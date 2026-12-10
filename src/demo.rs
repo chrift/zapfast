@@ -16521,6 +16521,63 @@ mod tests {
     }
 
     #[test]
+    fn gif_shortcut_focuses_search_and_arrows_choose_the_result_enter_sends() {
+        let mut app = app();
+        app.backend.record_demo_commands();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        apply_flags(&mut app, Some("gifs"));
+        app.picker = None;
+        app.picker_focus = false;
+        render(&mut app, &ctx);
+
+        frame_sized(
+            &mut app,
+            &ctx,
+            780.0,
+            vec![key(
+                egui::Key::G,
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+            )],
+        );
+        assert_eq!(app.picker, Some(crate::model::PickerTab::Gifs));
+        render(&mut app, &ctx);
+        assert!(ctx.memory(|memory| { memory.has_focus(egui::Id::unique("gif-search")) }));
+
+        for (key_name, selected) in [
+            (egui::Key::ArrowDown, 3),
+            (egui::Key::ArrowRight, 4),
+            (egui::Key::ArrowUp, 1),
+        ] {
+            frame_sized(
+                &mut app,
+                &ctx,
+                780.0,
+                vec![key(key_name, egui::Modifiers::NONE)],
+            );
+            assert_eq!(app.gif_selected, selected);
+            assert!(ctx.memory(|memory| { memory.has_focus(egui::Id::unique("gif-search")) }));
+        }
+
+        frame_sized(
+            &mut app,
+            &ctx,
+            780.0,
+            vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+        assert!(app.picker.is_none());
+        assert!(
+            app.backend
+                .take_demo_commands()
+                .iter()
+                .any(|command| matches!(
+                    command,
+                    crate::backend::Command::SendGif { gif, .. } if gif.id == "demo1"
+                ))
+        );
+    }
+
+    #[test]
     fn enter_retries_a_failed_gif_page_without_clearing_results() {
         for (next, query, expected_offset, retained) in [
             (Some(24), " cats ", 24, 6),

@@ -437,7 +437,7 @@ fn take_plain_key(ui: &mut egui::Ui, key: Key) -> bool {
     })
 }
 
-fn move_emoji_selection(selected: usize, count: usize, columns: usize, key: Key) -> usize {
+fn move_grid_selection(selected: usize, count: usize, columns: usize, key: Key) -> usize {
     if count == 0 {
         return 0;
     }
@@ -770,7 +770,7 @@ fn emoji_grid(
         })
         .sum();
     if let Some(key) = movement {
-        app.emoji_selected = move_emoji_selection(app.emoji_selected, emoji_count, columns, key);
+        app.emoji_selected = move_grid_selection(app.emoji_selected, emoji_count, columns, key);
     } else if emoji_count == 0 {
         app.emoji_selected = 0;
     } else {
@@ -930,12 +930,12 @@ mod emoji_tests {
 
     #[test]
     fn arrows_move_through_the_emoji_grid() {
-        assert_eq!(move_emoji_selection(0, 25, 10, Key::ArrowRight), 1);
-        assert_eq!(move_emoji_selection(1, 25, 10, Key::ArrowDown), 11);
-        assert_eq!(move_emoji_selection(11, 25, 10, Key::ArrowLeft), 10);
-        assert_eq!(move_emoji_selection(10, 25, 10, Key::ArrowUp), 0);
-        assert_eq!(move_emoji_selection(20, 25, 10, Key::ArrowDown), 20);
-        assert_eq!(move_emoji_selection(24, 25, 10, Key::ArrowRight), 24);
+        assert_eq!(move_grid_selection(0, 25, 10, Key::ArrowRight), 1);
+        assert_eq!(move_grid_selection(1, 25, 10, Key::ArrowDown), 11);
+        assert_eq!(move_grid_selection(11, 25, 10, Key::ArrowLeft), 10);
+        assert_eq!(move_grid_selection(10, 25, 10, Key::ArrowUp), 0);
+        assert_eq!(move_grid_selection(20, 25, 10, Key::ArrowDown), 20);
+        assert_eq!(move_grid_selection(24, 25, 10, Key::ArrowRight), 24);
     }
 
     fn found(query: &str) -> Vec<&'static str> {
@@ -1164,11 +1164,24 @@ fn gif_tab(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
             return;
         }
     }
+    let search_active =
+        app.picker_focus || ui.memory(|memory| memory.has_focus(egui::Id::unique("gif-search")));
+    let movement = search_active
+        .then(|| {
+            [
+                Key::ArrowLeft,
+                Key::ArrowRight,
+                Key::ArrowUp,
+                Key::ArrowDown,
+            ]
+            .into_iter()
+            .find(|key| take_plain_key(ui, *key))
+        })
+        .flatten();
+    let submit = search_active && take_plain_key(ui, Key::Enter);
     let mut query = app.picker_search.clone();
-    let submit = ui.memory(|memory| memory.has_focus(egui::Id::unique("gif-search")))
-        && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
     let search_hint = gettext(app.locale, "Search GIFs via GIPHY");
-    search_box(
+    let response = search_box(
         ui,
         app.locale,
         palette,
@@ -1176,10 +1189,17 @@ fn gif_tab(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
         &mut query,
         &search_hint,
     );
-    if query != app.picker_search {
+    let query_changed = query != app.picker_search;
+    if query_changed {
         app.picker_search = query.clone();
+        app.gif_selected = 0;
     }
-    if submit && (query.trim() != app.gif_query.trim() || app.gif_error.is_some()) {
+    if app.picker_focus {
+        app.picker_focus = false;
+        response.request_focus();
+    }
+    let searches = query.trim() != app.gif_query.trim() || app.gif_error.is_some();
+    if submit && searches {
         if query.trim() == app.gif_query.trim() && app.gif_next_offset.is_some() {
             app.actions.push(Action::MoreGifs);
         } else {
@@ -1201,6 +1221,13 @@ fn gif_tab(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
     }
     let results = app.gif_results.clone();
     let columns = 3;
+    app.gif_selected = if results.is_empty() {
+        0
+    } else if let Some(key) = movement {
+        move_grid_selection(app.gif_selected, results.len(), columns, key)
+    } else {
+        app.gif_selected.min(results.len() - 1)
+    };
     let gap = 6.0;
     let tile_width = (ui.available_width() - gap * (columns as f32 - 1.0)) / columns as f32;
     let mut picked = None;
@@ -1209,9 +1236,11 @@ fn gif_tab(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(gap, gap);
-            for row in results.chunks(columns) {
+            for (row_index, row) in results.chunks(columns).enumerate() {
                 ui.horizontal(|ui| {
-                    for gif in row {
+                    for (column, gif) in row.iter().enumerate() {
+                        let index = row_index * columns + column;
+                        let selected = index == app.gif_selected;
                         let ratio =
                             (gif.height.max(1) as f32 / gif.width.max(1) as f32).clamp(0.5, 1.4);
                         let size = vec2(tile_width, (tile_width * ratio).min(150.0));
@@ -1258,7 +1287,14 @@ fn gif_tab(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
                                     .corner_radius(6.0)
                                     .paint_at(ui, rect);
                             }
-                            if response.hovered() {
+                            if selected {
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    6.0,
+                                    Stroke::new(2.0, palette.accent),
+                                    egui::StrokeKind::Inside,
+                                );
+                            } else if response.hovered() {
                                 ui.painter().rect_stroke(
                                     rect,
                                     6.0,
@@ -1267,10 +1303,14 @@ fn gif_tab(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
                                 );
                             }
                         }
+                        if selected && movement.is_some() {
+                            response.scroll_to_me(Some(Align::Center));
+                        }
                         if response
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
                         {
+                            app.gif_selected = index;
                             picked = Some(gif.clone());
                         }
                     }
@@ -1298,6 +1338,9 @@ fn gif_tab(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
                 });
             }
         });
+    if submit && !searches && !results.is_empty() {
+        picked = results.get(app.gif_selected).cloned();
+    }
     if let Some(gif) = picked {
         app.actions.push(Action::SendGif(gif));
     }

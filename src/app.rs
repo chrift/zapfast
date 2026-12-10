@@ -747,6 +747,8 @@ pub struct App {
     pub selection_view: std::sync::Arc<std::sync::Mutex<Option<egui::Rect>>>,
     pub gif_query: String,
     pub gif_results: Vec<Gif>,
+    /// GIF result targeted by the arrow keys while search keeps focus.
+    pub gif_selected: usize,
     pub gif_next_offset: Option<usize>,
     gif_request: u64,
     /// GIF ids whose animated preview was requested for the current results.
@@ -1777,6 +1779,7 @@ impl App {
             selection_view: Default::default(),
             gif_query: String::new(),
             gif_results: Vec::new(),
+            gif_selected: 0,
             gif_next_offset: None,
             gif_request: 0,
             gif_requested: HashSet::new(),
@@ -2112,6 +2115,7 @@ impl App {
         self.gif_request = self.gif_request.wrapping_add(1);
         self.gif_query.clear();
         self.gif_results.clear();
+        self.gif_selected = 0;
         self.gif_next_offset = None;
         self.gif_pending = false;
         self.gif_error = None;
@@ -2145,6 +2149,7 @@ impl App {
         // backend fetched them.
         self.gif_query.clear();
         self.gif_results.clear();
+        self.gif_selected = 0;
         self.gif_requested.clear();
         self.gif_pending = false;
         self.gif_error = None;
@@ -9686,7 +9691,7 @@ impl App {
                 } else {
                     self.picker = Some(tab);
                     self.picker_search.clear();
-                    self.picker_focus = tab == PickerTab::Emoji;
+                    self.picker_focus = matches!(tab, PickerTab::Emoji | PickerTab::Gifs);
                     if tab == PickerTab::Emoji {
                         crate::emoji::prewarm(
                             ctx,
@@ -9694,6 +9699,7 @@ impl App {
                         );
                     }
                     self.emoji_selected = 0;
+                    self.gif_selected = 0;
                     self.emoji_jump = None;
                     if tab == PickerTab::Stickers {
                         self.stickers_pending = self.stickers.is_empty()
@@ -9949,6 +9955,7 @@ impl App {
             Action::SearchGifs(query) => {
                 self.gif_query = query.trim().to_owned();
                 self.gif_results.clear();
+                self.gif_selected = 0;
                 self.gif_next_offset = None;
                 self.request_gif_page(0);
             }

@@ -116,6 +116,26 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             );
         }
         key(Modifiers::COMMAND, Key::K, Action::FocusSearch);
+        if app.chat_view()
+            && app.current_chat().is_some_and(Chat::can_send)
+            && app
+                .open_chat
+                .as_ref()
+                .is_some_and(|chat| !app.blocklist.contains(chat))
+            && app.dialog.is_none()
+            && !app.show_update
+            && app.reaction_target.is_none()
+            && app.recording.is_none()
+            && app.selection.is_none()
+            && app.editing.is_none()
+            && (app.call.is_none() || app.call_surface_hidden)
+        {
+            key(
+                Modifiers::COMMAND | Modifiers::SHIFT,
+                Key::G,
+                Action::TogglePicker(crate::model::PickerTab::Gifs),
+            );
+        }
         if let Some(next_account) = next_account {
             key(Modifiers::COMMAND | Modifiers::SHIFT, Key::A, next_account);
         }
@@ -1184,6 +1204,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
         "Walk the open chat's search results and jump to one",
     ),
     ("Ctrl+L", "Focus the message input"),
+    ("Ctrl+Shift+G", "Open GIF search"),
     ("Alt+↑ / Alt+↓", "Previous / next chat"),
     ("Ctrl+Shift+[ / ]", "Previous / next chat, as in WhatsApp"),
     ("Ctrl+1..9", "Open a chat by its position in the chat list"),
@@ -1259,6 +1280,7 @@ pub fn does(locale: crate::i18n::Locale, what: &'static str) -> std::borrow::Cow
             "Walk the open chat's search results and jump to one",
         ),
         "Focus the message input" => gettext(locale, "Focus the message input"),
+        "Open GIF search" => gettext(locale, "Open GIF search"),
         "Previous / next chat" => gettext(locale, "Previous / next chat"),
         "Previous / next chat, as in WhatsApp" => {
             gettext(locale, "Previous / next chat, as in WhatsApp")
@@ -2467,6 +2489,34 @@ mod tests {
                 ..Modifiers::NONE
             },
         ]
+    }
+
+    #[test]
+    fn command_shift_g_opens_the_gif_picker_for_a_sendable_chat() {
+        let (_root, mut app, ids) = app_with_chats(1);
+        app.open_chat = Some(ids[0].clone());
+        let ctx = egui::Context::default();
+        for modifiers in ctrl_shift() {
+            app.actions.clear();
+            assert!(!press(&mut app, &ctx, Key::G, modifiers));
+            assert!(app.actions.iter().any(|action| matches!(
+                action,
+                Action::TogglePicker(crate::model::PickerTab::Gifs)
+            )));
+        }
+
+        app.actions.clear();
+        app.chats[0].read_only = true;
+        assert!(press(
+            &mut app,
+            &ctx,
+            Key::G,
+            Modifiers::COMMAND | Modifiers::SHIFT
+        ));
+        assert!(
+            app.actions.is_empty(),
+            "a read-only chat has no GIF composer"
+        );
     }
 
     #[test]
