@@ -104,6 +104,7 @@ impl AppDirs {
             id: id.clone(),
             state: self.state.join("accounts").join(id.as_str()),
             cache: self.cache.join("accounts").join(id.as_str()),
+            shared_cache: self.cache.clone(),
         }
     }
 
@@ -114,6 +115,7 @@ impl AppDirs {
             id: AccountId::first(),
             state: self.state.clone(),
             cache: self.cache.clone(),
+            shared_cache: self.cache.clone(),
         }
     }
 
@@ -309,6 +311,7 @@ pub struct AccountDirs {
     pub id: AccountId,
     pub state: PathBuf,
     pub cache: PathBuf,
+    shared_cache: PathBuf,
 }
 
 impl AccountDirs {
@@ -354,6 +357,12 @@ impl AccountDirs {
 
     pub fn saved_sticker_dir(&self) -> PathBuf {
         self.state.join("stickers")
+    }
+
+    /// Process-wide speech models. They contain no account or message data,
+    /// so every linked account shares one verified copy.
+    pub fn transcription_model_dir(&self) -> PathBuf {
+        self.shared_cache.join("transcription")
     }
 
     /// ZapFast's copy of the chosen chat wallpaper image for this account.

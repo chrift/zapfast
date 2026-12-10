@@ -8089,6 +8089,8 @@ mod media_path_tests {
                     seconds: None,
                     voice_note: true,
                     waveform: Vec::new(),
+                    transcript: None,
+                    transcription: Default::default(),
                 },
             ),
             (chat, "deleted", 13, Content::Revoked),

@@ -12118,13 +12118,19 @@ fn voice_player(
     let button = 36.0;
     let bar_height = 30.0;
     let chip = 44.0;
-    let voice_note = matches!(
-        message.content,
+    let (voice_note, transcript, transcription) = match &message.content {
         Content::Audio {
-            voice_note: true,
+            voice_note,
+            transcript,
+            transcription,
             ..
-        }
-    );
+        } => (*voice_note, transcript.as_deref(), transcription),
+        _ => unreachable!("voice_player only draws audio messages"),
+    };
+    let offers_transcription = voice_note
+        && transcript.is_none()
+        && matches!(transcription, crate::model::TranscriptionState::Idle);
+    let transcribe_button = 28.0;
     // The chip appears with the playable clip; the waveform takes its space
     // back while the audio is still downloading.
     let shows_chip = media.path.is_some();
@@ -12132,6 +12138,11 @@ fn voice_player(
         - button
         - 10.0
         - if shows_chip { chip + 10.0 } else { 0.0 }
+        - if offers_transcription {
+            transcribe_button + 10.0
+        } else {
+            0.0
+        }
         - if voice_note { 0.0 } else { button + 10.0 })
     .max(0.0);
     let bars: Vec<u8> = if !waveform.is_empty() {
@@ -12402,8 +12413,116 @@ fn voice_player(
                     )
                 });
             }
+            if offers_transcription {
+                let label = crate::i18n::gettext(view.locale, "Transcribe");
+                let response = theme::circle_button(
+                    ui,
+                    Icon::FileText,
+                    transcribe_button,
+                    fill,
+                    hover,
+                    palette.accent,
+                    &label,
+                );
+                controls = controls.union(response.rect);
+                if response.clicked() {
+                    actions.push(Action::TranscribeVoice {
+                        chat: view.chat.id.clone(),
+                        message: message.id.clone(),
+                    });
+                }
+            }
         },
     );
+    if voice_note
+        && (transcript.is_some()
+            || !matches!(transcription, crate::model::TranscriptionState::Idle))
+    {
+        ui.add_space(5.0);
+        ui.allocate_ui_with_layout(
+            vec2(width.max(0.0), 0.0),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ui.set_width(width.max(0.0));
+                if let Some(transcript) = transcript {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(transcript)
+                                .font(theme::regular(13.5))
+                                .color(palette.text),
+                        )
+                        .wrap()
+                        .selectable(true),
+                    );
+                    return;
+                }
+                match transcription {
+                    crate::model::TranscriptionState::Idle => {}
+                    crate::model::TranscriptionState::Queued => {
+                        ui.horizontal(|ui| {
+                            theme::progress(ui, 14.0, None, palette.accent);
+                            theme::text(
+                                ui,
+                                crate::i18n::gettext(view.locale, "Waiting to transcribe"),
+                                theme::regular(12.5),
+                                palette.secondary,
+                            );
+                        });
+                    }
+                    crate::model::TranscriptionState::DownloadingModel(percent) => {
+                        ui.horizontal(|ui| {
+                            theme::progress(
+                                ui,
+                                14.0,
+                                Some(f32::from(*percent) / 100.0),
+                                palette.accent,
+                            );
+                            theme::text(
+                                ui,
+                                crate::i18n::gettext(
+                                    view.locale,
+                                    "Downloading speech model… {percent}%",
+                                )
+                                .replace("{percent}", &percent.to_string()),
+                                theme::regular(12.5),
+                                palette.secondary,
+                            );
+                        });
+                    }
+                    crate::model::TranscriptionState::Transcribing => {
+                        ui.horizontal(|ui| {
+                            theme::progress(ui, 14.0, None, palette.accent);
+                            theme::text(
+                                ui,
+                                crate::i18n::gettext(view.locale, "Transcribing…"),
+                                theme::regular(12.5),
+                                palette.secondary,
+                            );
+                        });
+                    }
+                    crate::model::TranscriptionState::Failed(error) => {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(error)
+                                    .font(theme::regular(12.5))
+                                    .color(palette.danger),
+                            )
+                            .wrap(),
+                        );
+                        let retry = crate::i18n::gettext(view.locale, "Try again");
+                        if theme::soft_button(ui, &palette, Some(Icon::FileText), &retry, false)
+                            .clicked()
+                        {
+                            actions.push(Action::TranscribeVoice {
+                                chat: view.chat.id.clone(),
+                                message: message.id.clone(),
+                            });
+                        }
+                    }
+                }
+            },
+        );
+    }
     // Only this frame's rect: one left from an earlier frame, before the row
     // scrolled or the controls went, would keep its clicks from the row.
     let controls_id = player_controls_id(&view.chat.id, &message.id);

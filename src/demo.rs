@@ -642,6 +642,8 @@ pub fn populate(app: &mut App) {
                     seconds: Some(42),
                     voice_note: true,
                     waveform: demo_waveform(),
+                    transcript: None,
+                    transcription: Default::default(),
                 },
             );
             // The reply below says it was heard.
@@ -658,6 +660,8 @@ pub fn populate(app: &mut App) {
                 seconds: Some(11),
                 voice_note: true,
                 waveform: demo_waveform(),
+                transcript: None,
+                transcription: Default::default(),
             },
         ),
         {
@@ -13315,6 +13319,8 @@ mod tests {
                         seconds: Some(5),
                         voice_note: note,
                         waveform: demo_waveform(),
+                        transcript: None,
+                        transcription: Default::default(),
                     },
                 )];
                 render(&mut app, &ctx);
@@ -13386,6 +13392,8 @@ mod tests {
                         seconds: Some(353),
                         voice_note: false,
                         waveform: Vec::new(),
+                        transcript: None,
+                        transcription: Default::default(),
                     },
                 )
             })
@@ -13626,6 +13634,8 @@ mod tests {
                 seconds: Some(5),
                 voice_note: true,
                 waveform: demo_waveform(),
+                transcript: None,
+                transcription: Default::default(),
             },
         )];
         render(&mut app, &ctx);
@@ -13686,6 +13696,8 @@ mod tests {
                 seconds: Some(5),
                 voice_note: true,
                 waveform: demo_waveform(),
+                transcript: None,
+                transcription: Default::default(),
             },
         )];
         render(&mut app, &ctx);

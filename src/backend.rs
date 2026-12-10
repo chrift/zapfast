@@ -353,6 +353,13 @@ pub enum Command {
         chat: ChatId,
         message: String,
     },
+    /// Transcribes a voice note at the reader's request.
+    TranscribeVoice {
+        chat: ChatId,
+        message: String,
+    },
+    /// Enables local transcription for new incoming voice notes only.
+    SetAutoTranscribe(bool),
     /// Downloads a motion photo's clip.
     DownloadMotion {
         chat: ChatId,
@@ -1124,6 +1131,18 @@ pub enum Command {
         id: String,
         result: Result<PathBuf, String>,
     },
+    /// Internal speech-recognition state from its blocking worker.
+    TranscriptionProgress {
+        chat: ChatId,
+        message: String,
+        state: crate::model::TranscriptionState,
+    },
+    /// Internal final speech-recognition result.
+    Transcribed {
+        chat: ChatId,
+        message: String,
+        result: Result<crate::transcription::Outcome, String>,
+    },
     /// Internal motion-clip download result.
     MotionDownloaded {
         chat: ChatId,
@@ -1598,6 +1617,12 @@ pub enum Event {
         chat: ChatId,
         message: String,
         percent: u8,
+    },
+    /// Local voice-note transcription progress or a retryable failure.
+    Transcription {
+        chat: ChatId,
+        message: String,
+        state: crate::model::TranscriptionState,
     },
     /// How far a file being sent has gone out, for the strip above the
     /// composer, and roughly how many seconds the rest takes. The first one,

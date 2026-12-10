@@ -287,6 +287,8 @@ pub fn respond(app: &mut App) {
                         seconds: Some(seconds.max(1.0) as u32),
                         voice_note: true,
                         waveform: crate::voice::waveform(&samples),
+                        transcript: None,
+                        transcription: Default::default(),
                     },
                 );
                 row.id = "tour-voice".into();

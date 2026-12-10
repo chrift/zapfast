@@ -594,6 +594,21 @@ Their next message ends the dots right away, even when WhatsApp's own "stopped t
 A voice message or audio file whose download fails says why in its player and
 retries when clicked, and the message keeps its width.
 
+Choose the **Transcribe** button in a voice message's player to turn its English speech into
+selectable text. Recognition runs inside ZapFast: the voice message and its
+transcript are not sent to a speech service. The first transcription downloads
+and verifies a shared 148 MiB English speech model; later messages reuse the
+loaded model. A successful transcript is kept with the message in the encrypted
+archive. Silence and non-speech stay retryable instead of being saved as words.
+
+**Settings > Chats > Transcribe voice notes automatically** applies the same
+local recognition to each new incoming voice message for that number. It does
+not go back through existing messages or transcribe audio-file attachments.
+Automatic transcription observes the 64 MiB automatic-download limit; clicking
+**Transcribe** is an explicit request and may download a larger voice message.
+Model download, queued recognition, transcription, and retryable failures are
+shown directly below the waveform.
+
 ## Calls
 
 The phone and camera buttons in a one-to-one chat's header start a voice or a

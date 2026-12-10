@@ -180,6 +180,9 @@ sonora-aec3 = "0.2"
 symphonia = { version = "0.5.5", default-features = false, features = ["aac"] }
 opus = "0.4"
 ogg = "0.9"
+# Local English voice-note transcription. The macOS build uses Metal, while
+# Linux and Windows keep the portable CPU backend.
+whisper-rs = { version = "0.16", default-features = false }
 # Converts animated Signal APNG stickers to the animated WebP used by WhatsApp.
 webp-animation = "0.10"
 # Encodes stickers made from pictures as still lossy WebP. Already included
@@ -331,6 +334,7 @@ winit = { version = "0.30", default-features = false, features = ["wayland-csd-a
 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
+whisper-rs = { version = "0.16", default-features = false, features = ["metal"] }
 # The application menu bar, built with tray-icon's muda at the version
 # fastframe-tray uses.
 tray-icon = { version = "0.27", default-features = false }

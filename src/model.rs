@@ -865,6 +865,14 @@ pub enum Content {
         /// Sender-provided 64-bar voice waveform.
         #[serde(default)]
         waveform: Vec<u8>,
+        /// Locally generated English transcript. It is part of the encrypted
+        /// archive row and is never sent to WhatsApp.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transcript: Option<String>,
+        /// In-process work state. A restart may retry, but never mistakes an
+        /// interrupted job for a completed transcript.
+        #[serde(skip)]
+        transcription: TranscriptionState,
     },
     Document {
         media: Media,
@@ -1687,13 +1695,24 @@ impl Content {
             Self::Interactive {
                 card: Some(old), ..
             },
-        ) = (self, old)
+        ) = (&mut *self, old)
         {
             for (new, old) in new.carousel.iter_mut().zip(&old.carousel) {
                 if let (Some(new), Some(old)) = (&mut new.image, &old.image) {
                     new.path = old.path.clone();
                 }
             }
+        }
+        if let (
+            Self::Audio {
+                transcript: new, ..
+            },
+            Self::Audio {
+                transcript: old, ..
+            },
+        ) = (&mut *self, old)
+        {
+            *new = old.clone();
         }
     }
 
@@ -1725,7 +1744,7 @@ impl Content {
             Self::Interactive {
                 card: Some(old), ..
             },
-        ) = (self, other)
+        ) = (&mut *self, other)
         {
             for (new, old) in new.carousel.iter_mut().zip(&old.carousel) {
                 if let (Some(new), Some(old)) = (&mut new.image, &old.image)
@@ -1734,6 +1753,19 @@ impl Content {
                     new.path = old.path.clone();
                 }
             }
+        }
+        if let (
+            Self::Audio {
+                transcript: new, ..
+            },
+            Self::Audio {
+                transcript: Some(old),
+                ..
+            },
+        ) = (&mut *self, other)
+            && new.is_none()
+        {
+            *new = Some(old.clone());
         }
     }
 
@@ -2073,6 +2105,17 @@ pub enum MediaState {
     #[default]
     Idle,
     Downloading,
+    Failed(String),
+}
+
+/// Work shown beneath a voice note while its local transcript is prepared.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum TranscriptionState {
+    #[default]
+    Idle,
+    Queued,
+    DownloadingModel(u8),
+    Transcribing,
     Failed(String),
 }
 
@@ -3112,6 +3155,12 @@ pub enum Action {
         /// automatic download limit.
         manual: bool,
         card: Option<usize>,
+        chat: ChatId,
+        message: String,
+    },
+    /// Transcribes one English voice note locally, downloading the verified
+    /// speech model on first use.
+    TranscribeVoice {
         chat: ChatId,
         message: String,
     },
@@ -4488,11 +4537,54 @@ mod tests {
                 media: media(),
                 seconds: Some(65),
                 voice_note: true,
-                waveform: Vec::new()
+                waveform: Vec::new(),
+                transcript: None,
+                transcription: Default::default(),
             }
             .summary(),
             "Voice message (1:05)"
         );
+    }
+
+    #[test]
+    fn a_voice_transcript_is_persisted_but_its_job_state_is_not() {
+        let voice = Content::Audio {
+            media: media(),
+            seconds: Some(12),
+            voice_note: true,
+            waveform: Vec::new(),
+            transcript: Some("Meet me at five.".into()),
+            transcription: TranscriptionState::Failed("old failure".into()),
+        };
+        let json = serde_json::to_string(&voice).unwrap();
+        assert!(json.contains("Meet me at five."));
+        assert!(!json.contains("old failure"));
+        let restored: Content = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            restored,
+            Content::Audio {
+                transcript: Some(ref text),
+                transcription: TranscriptionState::Idle,
+                ..
+            } if text == "Meet me at five."
+        ));
+
+        let mut reclassified = Content::Audio {
+            media: media(),
+            seconds: Some(12),
+            voice_note: true,
+            waveform: Vec::new(),
+            transcript: None,
+            transcription: TranscriptionState::Idle,
+        };
+        reclassified.keep_local_paths(&restored);
+        assert!(matches!(
+            reclassified,
+            Content::Audio {
+                transcript: Some(ref text),
+                ..
+            } if text == "Meet me at five."
+        ));
     }
 
     #[test]
@@ -4510,6 +4602,8 @@ mod tests {
             seconds: Some(65),
             voice_note: true,
             waveform: Vec::new(),
+            transcript: None,
+            transcription: Default::default(),
         };
         assert_eq!(voice.summary_in(Locale::Spanish), "Mensaje de voz (1:05)");
         // The longest label wins: a video message is not a "Video".
@@ -4686,6 +4780,8 @@ mod tests {
             seconds: Some(65),
             voice_note: true,
             waveform: Vec::new(),
+            transcript: None,
+            transcription: Default::default(),
         };
         assert_eq!(voice.full_summary(), voice.summary());
     }
@@ -4858,6 +4954,8 @@ mod tests {
                     seconds: None,
                     voice_note: true,
                     waveform: Vec::new(),
+                    transcript: None,
+                    transcription: Default::default(),
                 },
             ),
             row("deleted", 13, Content::Revoked),

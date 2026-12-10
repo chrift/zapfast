@@ -568,6 +568,8 @@ mod tests {
             seconds: Some(42),
             voice_note: true,
             waveform: vec![],
+            transcript: None,
+            transcription: Default::default(),
         };
         assert_eq!(content_description(en, &voice, ""), "Voice message, 0:42");
         let photo = Content::Image {

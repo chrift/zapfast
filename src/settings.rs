@@ -837,6 +837,9 @@ pub struct AccountSettings {
     pub send_typing: bool,
     #[serde(alias = "auto_download_images")]
     pub auto_download: bool,
+    /// Transcribe new incoming voice notes locally as they arrive.
+    #[serde(default)]
+    pub auto_transcribe_voice: bool,
     pub last_chat: Option<String>,
     pub notifications: bool,
     /// Which chats notify once, then stay quiet for ten minutes.
@@ -862,6 +865,7 @@ impl Default for AccountSettings {
             send_read_receipts: true,
             send_typing: true,
             auto_download: true,
+            auto_transcribe_voice: false,
             last_chat: None,
             notifications: true,
             limit_notifications: NotificationLimit::Off,
@@ -880,6 +884,7 @@ impl AccountSettings {
             send_read_receipts: settings.send_read_receipts,
             send_typing: settings.send_typing,
             auto_download: settings.auto_download,
+            auto_transcribe_voice: false,
             last_chat: settings.last_chat.clone(),
             notifications: settings.notifications,
             limit_notifications: NotificationLimit::Off,
@@ -1521,6 +1526,7 @@ mod giphy_tests {
     fn notification_limits_are_off_unless_saved() {
         let settings: AccountSettings = serde_json::from_str(r#"{"notifications":true}"#).unwrap();
         assert_eq!(settings.limit_notifications, NotificationLimit::Off);
+        assert!(!settings.auto_transcribe_voice);
         let saved = AccountSettings {
             limit_notifications: NotificationLimit::Group,
             ..AccountSettings::default()

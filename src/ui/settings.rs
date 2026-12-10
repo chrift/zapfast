@@ -476,6 +476,14 @@ fn sections(app: &App) -> Vec<Section> {
         |settings| &mut settings.auto_download,
     );
     chats.account_toggle(
+        translated(locale, "Transcribe voice notes automatically"),
+        translated(
+            locale,
+            "Transcribes new incoming English voice notes on this computer. The first use downloads a verified 148 MiB speech model.",
+        ),
+        |settings| &mut settings.auto_transcribe_voice,
+    );
+    chats.account_toggle(
         translated(locale, "Fetch older history"),
         translated(
             locale,

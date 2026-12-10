@@ -15,7 +15,7 @@ use crate::image_preview::PreviewState;
 use crate::model::{
     AccountId, Action, Chat, ChatFilter, ChatId, ChatMedia, Contact, Content, Delivery, Dialog,
     Gif, GifError, InfoPanel, InfoView, Label, Media, MediaState, Message, Page, PickerTab, Scroll,
-    SidebarDisplayMode, StickerPack, StickerShelf, Toast, ToastKind,
+    SidebarDisplayMode, StickerPack, StickerShelf, Toast, ToastKind, TranscriptionState,
 };
 use crate::nav::{History, Location};
 use crate::paths::AppDirs;
@@ -5121,6 +5121,25 @@ impl App {
                     .or_default()
                     .insert(message, percent);
             }
+            Event::Transcription {
+                chat,
+                message,
+                state,
+            } => {
+                if let Some(Content::Audio {
+                    transcript,
+                    transcription,
+                    ..
+                }) = self
+                    .conversations
+                    .get_mut(&chat)
+                    .and_then(|conversation| conversation.message_mut(&message))
+                    .map(|message| &mut message.content)
+                    && transcript.is_none()
+                {
+                    *transcription = state;
+                }
+            }
             Event::UploadProgress {
                 id,
                 gate,
@@ -7883,6 +7902,20 @@ impl App {
         }
     }
 
+    /// Sends the per-account automatic-transcription preference to the worker.
+    /// The worker owns live-message classification, media downloads and the
+    /// encrypted archive, so it is the only layer that can apply it without
+    /// mistaking history replay for a new arrival.
+    fn sync_transcription_settings(&mut self) {
+        for account in &mut self.accounts {
+            let wanted = account.settings.auto_transcribe_voice;
+            if account.auto_transcribe_sent != Some(wanted) {
+                account.backend.send(Command::SetAutoTranscribe(wanted));
+                account.auto_transcribe_sent = Some(wanted);
+            }
+        }
+    }
+
     fn save_settings(&mut self) {
         self.settings_dirty = false;
         self.last_settings_save = Instant::now();
@@ -8705,6 +8738,34 @@ impl App {
                     chat,
                     message,
                 });
+            }
+            Action::TranscribeVoice { chat, message } => {
+                let Some(Content::Audio {
+                    voice_note: true,
+                    transcript,
+                    transcription,
+                    ..
+                }) = self
+                    .conversations
+                    .get_mut(&chat)
+                    .and_then(|conversation| conversation.message_mut(&message))
+                    .map(|message| &mut message.content)
+                else {
+                    return;
+                };
+                if transcript.is_some()
+                    || matches!(
+                        transcription,
+                        TranscriptionState::Queued
+                            | TranscriptionState::DownloadingModel(_)
+                            | TranscriptionState::Transcribing
+                    )
+                {
+                    return;
+                }
+                *transcription = TranscriptionState::Queued;
+                self.backend
+                    .send(Command::TranscribeVoice { chat, message });
             }
             Action::UnreadableMedia {
                 chat,
@@ -11575,6 +11636,7 @@ impl App {
         self.apply_actions(ctx);
         self.sync_chat_export_permission();
         self.sync_prefetch();
+        self.sync_transcription_settings();
         self.hold_media();
         self.follow_receipts();
         self.sync_badge();
@@ -22710,8 +22772,54 @@ mod tests {
             seconds: Some(3),
             voice_note: true,
             waveform: Vec::new(),
+            transcript: None,
+            transcription: Default::default(),
         };
         row
+    }
+
+    #[test]
+    fn repeated_transcribe_clicks_queue_one_local_job_and_show_progress() {
+        let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let chat = "fixture@s.whatsapp.net";
+        app.conversations.entry(chat.into()).or_default().messages =
+            vec![voice(chat, "voice", 1, Some("/tmp/voice.ogg"))];
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            app.apply(
+                Action::TranscribeVoice {
+                    chat: chat.into(),
+                    message: "voice".into(),
+                },
+                &ctx,
+            );
+        }
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::TranscribeVoice { chat: queued, message })
+                if queued == chat && message == "voice"
+        ));
+        assert!(commands.try_recv().is_err());
+        app.apply_backend_event(
+            Event::Transcription {
+                chat: chat.into(),
+                message: "voice".into(),
+                state: TranscriptionState::DownloadingModel(37),
+            },
+            true,
+        );
+        assert!(matches!(
+            app.conversations
+                .get(chat)
+                .and_then(|conversation| conversation.message("voice"))
+                .map(|message| &message.content),
+            Some(Content::Audio {
+                transcription: TranscriptionState::DownloadingModel(37),
+                ..
+            })
+        ));
     }
 
     #[test]

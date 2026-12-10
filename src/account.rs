@@ -46,6 +46,8 @@ pub struct Account {
     /// The background-history state last sent to this account's worker: the
     /// switch and the chat on screen.
     pub(crate) prefetch_sent: Option<(bool, Option<ChatId>)>,
+    /// Automatic voice-note setting last sent to this account's worker.
+    pub(crate) auto_transcribe_sent: Option<bool>,
     pub scroll_chat_into_view: Option<ChatId>,
     pub drafts: HashMap<ChatId, String>,
     /// Whether the open chat had a draft when opened. Keep its list priority
@@ -259,6 +261,7 @@ impl Account {
             conversations: HashMap::new(),
             open_chat,
             prefetch_sent: None,
+            auto_transcribe_sent: None,
             scroll_chat_into_view: None,
             drafts: HashMap::new(),
             open_draft_priority: false,
@@ -380,7 +383,15 @@ impl Account {
         // same way the window reads it: no command can reach it that early.
         let locale = crate::i18n::resolve(legacy.interface_language);
         let backend = Backend::spawn(dirs.clone(), locale, waker.clone());
-        Ok(Self::new(id, dirs, settings, backend))
+        // Queue the per-account switch before the worker is allowed to start,
+        // so a voice note arriving in its first connection cannot outrun it.
+        backend.send(crate::backend::Command::SetAutoTranscribe(
+            settings.auto_transcribe_voice,
+        ));
+        let auto_transcribe = settings.auto_transcribe_voice;
+        let mut account = Self::new(id, dirs, settings, backend);
+        account.auto_transcribe_sent = Some(auto_transcribe);
+        Ok(account)
     }
 
     pub fn detached(

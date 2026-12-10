@@ -80,6 +80,7 @@ use crate::model::UploadGate;
 use crate::model::{
     ATTACHMENT_DOWNLOAD_LIMIT, Chat, ChatId, ChatKind, Contact, Content, Delivery, Gif, GifError,
     GifPage, LIVE_LOCATION_LIMIT, LinkPreview, Media, MentionRef, Message, Quoted, Reaction,
+    TranscriptionState,
 };
 use crate::paths::AccountDirs;
 use crate::privacy::{self, PrivacyChoice, PrivacyKind};
@@ -1368,6 +1369,8 @@ pub async fn run(
         stars_recovered,
         stars_recovering: false,
         downloads: HashSet::new(),
+        auto_transcribe: false,
+        transcriptions: HashSet::new(),
         status_downloads: HashSet::new(),
         read_sync: ReadSync::default(),
         favorite_chats: Default::default(),
@@ -2034,6 +2037,10 @@ struct Worker {
     stars_recovering: bool,
     /// Active attachment downloads by chat, message id, and carousel card.
     downloads: HashSet<(ChatId, String, Option<usize>)>,
+    /// Whether newly arriving voice notes should be transcribed locally.
+    auto_transcribe: bool,
+    /// Voice notes waiting for media, the model, or the recognizer.
+    transcriptions: HashSet<(ChatId, String)>,
     /// Status pictures downloading now, by status id.
     status_downloads: HashSet<String>,
     /// Serial forward in flight. The next send waits for the running one.
@@ -6811,6 +6818,18 @@ impl Worker {
         // still ends the dots.
         let notify = unread && !self.syncing;
         let incoming = (is_new && !stored.from_me).then(|| stored.clone());
+        let auto_transcribe = self.auto_transcribe
+            && incoming.as_ref().is_some_and(|message| {
+                matches!(
+                    message.content,
+                    Content::Audio {
+                        voice_note: true,
+                        transcript: None,
+                        ..
+                    }
+                )
+            });
+        let incoming_id = auto_transcribe.then(|| stored.id.clone());
         self.emit(Event::Messages {
             chat: chat.clone(),
             messages: vec![stored],
@@ -6826,10 +6845,13 @@ impl Worker {
         self.emit_chat(&chat);
         if let Some(message) = incoming {
             self.emit(Event::Incoming {
-                chat,
+                chat: chat.clone(),
                 message: Box::new(message),
                 notify,
             });
+        }
+        if let Some(id) = incoming_id {
+            self.request_transcription(chat, id, false);
         }
     }
 
@@ -8390,6 +8412,9 @@ impl Worker {
                 chat,
                 message,
             } => self.download_media(chat, message, card, manual),
+            Command::TranscribeVoice { chat, message } => {
+                self.request_transcription(chat, message, true)
+            }
             Command::FetchAvatar { id, full, force } => self.fetch_avatar(id, full, force),
             Command::LoadChatMedia { chat, around } => self.emit_chat_media(chat, around),
             Command::EditText {
@@ -8565,6 +8590,7 @@ impl Worker {
                 });
             }
             Command::SetLocale(locale) => self.locale = locale,
+            Command::SetAutoTranscribe(enabled) => self.auto_transcribe = enabled,
             Command::SetProxy(setting) => {
                 crate::proxy::configure(&setting);
                 // Reconnect so the WhatsApp connection uses the new route.
@@ -10070,6 +10096,16 @@ impl Worker {
                 id,
                 result,
             } => self.downloaded(chat, id, card, result),
+            Command::TranscriptionProgress {
+                chat,
+                message,
+                state,
+            } => self.transcription_progress(chat, message, state),
+            Command::Transcribed {
+                chat,
+                message,
+                result,
+            } => self.transcribed(chat, message, result),
             Command::DownloadMotion { chat, message } => self.download_motion(chat, message),
             Command::MotionDownloaded { chat, id, result } => {
                 let result = result
@@ -11436,6 +11472,141 @@ impl Worker {
         self.download_media(chat, id, None, false);
     }
 
+    /// Queues a voice note for the one shared local recognizer. Automatic
+    /// requests retain the normal attachment-size limit; a click is manual
+    /// and can fetch a larger note just like the download button beside it.
+    fn request_transcription(&mut self, chat: ChatId, id: String, manual: bool) {
+        let Some(message) = self.archive.message(&chat, &id).ok().flatten() else {
+            return;
+        };
+        let (path, needs_transcript) = match &message.content {
+            Content::Audio {
+                media,
+                voice_note: true,
+                transcript,
+                ..
+            } => (media.path.clone(), transcript.is_none()),
+            _ => return,
+        };
+        if !needs_transcript || !self.transcriptions.insert((chat.clone(), id.clone())) {
+            return;
+        }
+        self.emit(Event::Transcription {
+            chat: chat.clone(),
+            message: id.clone(),
+            state: TranscriptionState::Queued,
+        });
+        if let Some(path) = path.filter(|path| path.is_file()) {
+            self.launch_transcription(chat, id, path);
+        } else {
+            self.download_media(chat, id, None, manual);
+        }
+    }
+
+    fn launch_transcription(&self, chat: ChatId, id: String, path: PathBuf) {
+        let directory = self.dirs.transcription_model_dir();
+        let commands = self.commands.clone();
+        tokio::task::spawn_blocking(move || {
+            let download_commands = commands.clone();
+            let download_chat = chat.clone();
+            let download_id = id.clone();
+            let started_commands = commands.clone();
+            let started_chat = chat.clone();
+            let started_id = id.clone();
+            let result = crate::transcription::run(
+                &directory,
+                &path,
+                move |percent| {
+                    let _ = download_commands.send(Command::TranscriptionProgress {
+                        chat: download_chat.clone(),
+                        message: download_id.clone(),
+                        state: TranscriptionState::DownloadingModel(percent),
+                    });
+                },
+                move || {
+                    let _ = started_commands.send(Command::TranscriptionProgress {
+                        chat: started_chat.clone(),
+                        message: started_id.clone(),
+                        state: TranscriptionState::Transcribing,
+                    });
+                },
+            );
+            let _ = commands.send(Command::Transcribed {
+                chat,
+                message: id,
+                result,
+            });
+        });
+    }
+
+    fn transcription_progress(&self, chat: ChatId, message: String, state: TranscriptionState) {
+        if self
+            .transcriptions
+            .contains(&(chat.clone(), message.clone()))
+        {
+            self.emit(Event::Transcription {
+                chat,
+                message,
+                state,
+            });
+        }
+    }
+
+    fn transcribed(
+        &mut self,
+        chat: ChatId,
+        id: String,
+        result: Result<crate::transcription::Outcome, String>,
+    ) {
+        if !self.transcriptions.remove(&(chat.clone(), id.clone())) {
+            return;
+        }
+        match result {
+            Ok(crate::transcription::Outcome::Text(text)) => {
+                let Some(mut message) = self.archive.message(&chat, &id).ok().flatten() else {
+                    return;
+                };
+                let Content::Audio {
+                    voice_note: true,
+                    transcript,
+                    ..
+                } = &mut message.content
+                else {
+                    return;
+                };
+                if transcript.is_none() {
+                    *transcript = Some(text);
+                    match self
+                        .archive
+                        .set_content(&chat, &id, &message.content, message.edited)
+                    {
+                        Ok(true) => self.emit_message(&chat, &id),
+                        Ok(false) => {}
+                        Err(error) => {
+                            self.emit(Event::Transcription {
+                                chat,
+                                message: id,
+                                state: TranscriptionState::Failed(error.to_string()),
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(crate::transcription::Outcome::NoSpeech) => self.emit(Event::Transcription {
+                chat,
+                message: id,
+                state: TranscriptionState::Failed(
+                    crate::i18n::gettext(self.locale, "No speech was detected").into_owned(),
+                ),
+            }),
+            Err(error) => self.emit(Event::Transcription {
+                chat,
+                message: id,
+                state: TranscriptionState::Failed(error),
+            }),
+        }
+    }
+
     /// Downloads an attachment. A `manual` one, asked for by the reader, has
     /// no size limit; every download's deadline grows with its size.
     fn download_media(&mut self, chat: ChatId, id: String, card: Option<usize>, manual: bool) {
@@ -11829,12 +12000,28 @@ impl Worker {
         }
         let result = result.map_err(|error| failure_text(self.locale, &error));
         let result_ok = result.is_ok();
+        let transcription_result = (card.is_none()
+            && self.transcriptions.contains(&(chat.clone(), id.clone())))
+        .then(|| result.clone());
         self.emit(Event::Media {
             card,
-            chat,
-            message: id,
+            chat: chat.clone(),
+            message: id.clone(),
             result,
         });
+        if let Some(result) = transcription_result {
+            match result {
+                Ok(path) => self.launch_transcription(chat.clone(), id.clone(), path),
+                Err(error) => {
+                    self.transcriptions.remove(&(chat.clone(), id.clone()));
+                    self.emit(Event::Transcription {
+                        chat: chat.clone(),
+                        message: id.clone(),
+                        state: TranscriptionState::Failed(error),
+                    });
+                }
+            }
+        }
         if retried && !for_picker && result_ok {
             self.emit_stickers();
         }
@@ -14521,6 +14708,8 @@ fn classify_base(base: &wa::Message) -> Option<Content> {
             seconds: audio.seconds,
             voice_note: audio.ptt.unwrap_or(false),
             waveform: audio.waveform.clone().unwrap_or_default(),
+            transcript: None,
+            transcription: TranscriptionState::Idle,
         });
     }
     if let Some(document) = base.document_message.as_option() {
@@ -15106,6 +15295,8 @@ async fn prepare_voice(
             seconds: Some(seconds),
             voice_note: true,
             waveform,
+            transcript: None,
+            transcription: TranscriptionState::Idle,
         },
         thumbnail: None,
         bytes,
@@ -15262,6 +15453,8 @@ async fn prepare_media(
                 seconds: None,
                 voice_note: false,
                 waveform: Vec::new(),
+                transcript: None,
+                transcription: TranscriptionState::Idle,
             },
             thumbnail: None,
             bytes,
@@ -22705,6 +22898,8 @@ mod receipt_tests {
             stars_recovered: true,
             stars_recovering: false,
             downloads: HashSet::new(),
+            auto_transcribe: false,
+            transcriptions: HashSet::new(),
             status_downloads: HashSet::new(),
             read_sync: ReadSync::default(),
             favorite_chats: Default::default(),
