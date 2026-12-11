@@ -17406,76 +17406,39 @@ mod tests {
         render(app, ctx);
     }
 
-    /// One notch of the mouse wheel zooms like the + button and the opposite
-    /// notch undoes it, also with Ctrl/Cmd held, which egui turns into its own
-    /// steeper zoom curve. The interface keeps its own zoom.
+    /// Wheel input always scrolls, including while Ctrl or Command is held;
+    /// neither the picture nor the interface changes scale.
     #[test]
-    fn a_wheel_notch_zooms_the_previewed_image_like_the_zoom_buttons() {
-        let mut app = app();
-        let ctx = egui::Context::default();
-        let fitted = open_sample_preview(&mut app, &ctx);
-        let interface_zoom = ctx.zoom_factor();
-        let picture = preview_frame(&mut app, &ctx, vec![]);
-        for modifiers in [egui::Modifiers::NONE, egui::Modifiers::COMMAND] {
-            for (notch, expected) in [(1.0, fitted * 1.25), (-1.0, fitted)] {
-                wheel_at(
-                    &mut app,
-                    &ctx,
-                    picture.center(),
-                    egui::MouseWheelUnit::Line,
-                    notch,
-                    modifiers,
-                );
-                let scale = app.image_preview.as_ref().unwrap().scale();
-                assert!(
-                    (scale - expected).abs() < 1e-4,
-                    "{modifiers:?} notch {notch}: {scale}, not {expected}"
-                );
-            }
+    fn modifier_wheel_scrolls_the_preview_without_zooming() {
+        for modifiers in [
+            egui::Modifiers::NONE,
+            egui::Modifiers::CTRL,
+            egui::Modifiers::COMMAND,
+        ] {
+            let mut app = app();
+            let ctx = egui::Context::default();
+            open_sample_preview(&mut app, &ctx);
+            app.actions.push(crate::model::Action::ImageActualSize);
+            render(&mut app, &ctx);
+            let interface_zoom = ctx.zoom_factor();
+            let picture_zoom = app.image_preview.as_ref().unwrap().zoom();
+            let before = preview_frame(&mut app, &ctx, vec![]);
+            wheel_at(
+                &mut app,
+                &ctx,
+                before.center(),
+                egui::MouseWheelUnit::Line,
+                -1.0,
+                modifiers,
+            );
+            let after = preview_frame(&mut app, &ctx, vec![]);
+            assert!(
+                before.top() - after.top() > 20.0,
+                "{modifiers:?} did not scroll {before:?} to {after:?}"
+            );
+            assert_eq!(app.image_preview.as_ref().unwrap().zoom(), picture_zoom);
+            assert_eq!(ctx.zoom_factor(), interface_zoom);
         }
-        assert_eq!(ctx.zoom_factor(), interface_zoom);
-    }
-
-    /// egui keeps zooming a Ctrl/Cmd+wheel notch after the key comes up, so
-    /// letting go early must still leave exactly one step.
-    #[test]
-    fn releasing_ctrl_mid_notch_still_zooms_one_step() {
-        let mut app = app();
-        let ctx = egui::Context::default();
-        let fitted = open_sample_preview(&mut app, &ctx);
-        let centre = preview_frame(&mut app, &ctx, vec![]).center();
-        preview_frame(
-            &mut app,
-            &ctx,
-            vec![
-                egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
-                egui::Event::PointerMoved(centre),
-                egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Line,
-                    delta: egui::vec2(0.0, 1.0),
-                    modifiers: egui::Modifiers::COMMAND,
-                    phase: egui::TouchPhase::Move,
-                    source: egui::MouseWheelSource::Unknown,
-                },
-            ],
-        );
-        for _ in 0..3 {
-            preview_frame(&mut app, &ctx, vec![]);
-        }
-        preview_frame(
-            &mut app,
-            &ctx,
-            vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)],
-        );
-        for _ in 0..40 {
-            preview_frame(&mut app, &ctx, vec![]);
-        }
-        let scale = app.image_preview.as_ref().unwrap().scale();
-        assert!(
-            (scale - fitted * 1.25).abs() < 1e-4,
-            "{scale}, not {}",
-            fitted * 1.25
-        );
     }
 
     /// A pinch follows the fingers, even with Ctrl/Cmd held.
@@ -17625,10 +17588,10 @@ mod tests {
         assert_eq!(preview.zoom(), 1.0);
     }
 
-    /// Zooming with the wheel keeps the picture point under the pointer in
-    /// place, as laid out on screen.
+    /// Pinch zoom keeps the picture point under the pointer in place, as laid
+    /// out on screen.
     #[test]
-    fn wheel_zoom_keeps_the_pointed_at_pixel_under_the_pointer() {
+    fn pinch_zoom_keeps_the_pointed_at_pixel_under_the_pointer() {
         let mut app = app();
         let ctx = egui::Context::default();
         open_sample_preview(&mut app, &ctx);
@@ -17641,16 +17604,13 @@ mod tests {
         render(&mut app, &ctx);
         let before = preview_frame(&mut app, &ctx, vec![]);
         let spot = (pointer - before.min) / before.size();
-        wheel_at(
+        preview_frame(
             &mut app,
             &ctx,
-            pointer,
-            egui::MouseWheelUnit::Line,
-            1.0,
-            egui::Modifiers::NONE,
+            vec![egui::Event::PointerMoved(pointer), egui::Event::Zoom(1.25)],
         );
         let after = preview_frame(&mut app, &ctx, vec![]);
-        assert!(after.width() > before.width() * 1.2, "the wheel zoomed");
+        assert!(after.width() > before.width() * 1.2, "the pinch zoomed");
         let drift = after.min + spot * after.size() - pointer;
         assert!(drift.length() < 1.5, "the pixel drifted by {drift:?}");
     }

@@ -2932,9 +2932,12 @@ impl App {
         crate::theme::set_font(ctx, self.settings.font);
         crate::theme::install(ctx);
         // Zoom stays in the settings, so egui must not change it behind the
-        // app's back: the shortcuts below go through `Action::ZoomBy`.
+        // app's back: the shortcuts below go through `Action::ZoomBy`. Keep
+        // modifier-wheel gestures as scrolling too; otherwise egui removes
+        // their scroll delta even though its interface zoom is disabled.
         ctx.options_mut(|options| {
             options.zoom_with_keyboard = false;
+            options.input_options.zoom_modifier = egui::Modifiers::NONE;
             // Only our quit handler distinguishes Ctrl+Q from Ctrl+Alt+Q.
             options.quit_shortcuts.clear();
         });

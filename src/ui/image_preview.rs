@@ -654,11 +654,10 @@ fn still(
                 preview.set_fit_scale(size.x / texture.size.x);
             }
             let scroll_id = ui.make_persistent_id(egui::IdSalt::new("image-preview-scroll"));
-            let trackpad = app.scrolling.from_trackpad();
-            // Read before the scroll area, which would otherwise take the
-            // wheel. The zoom lands on the preview the viewer will put back,
-            // so the next frame lays out the new size.
-            let zoom = zoom_input(ui, stage, trackpad).map(|(factor, pointer)| {
+            // Read a native pinch before the scroll area. The zoom lands on
+            // the preview the viewer will put back, so the next frame lays
+            // out the new size. Wheel input always remains scrolling.
+            let zoom = zoom_input(ui, stage).map(|(factor, pointer)| {
                 preview.zoom_by(factor);
                 let zoomed = display_size(texture.size, canvas, preview.is_fit(), preview.zoom());
                 (pointer, zoomed)
@@ -1705,13 +1704,10 @@ fn fit_within(size: Vec2, rect: Rect) -> Rect {
     Rect::from_center_size(rect.center(), size * scale)
 }
 
-/// Zoom factor the wheel or a pinch asks for over the preview area, with the
-/// anchor point relative to the picture area. Each wheel notch is one header
-/// zoom step. A plain mouse wheel zooms instead of scrolling, so its delta is
-/// taken from the scroll area. Windows and X11 report touchpads as wheel
-/// lines, so two fingers zoom there; only scrolling reported in points
-/// (macOS, Wayland) keeps moving the picture.
-fn zoom_input(ui: &mut egui::Ui, area: Rect, trackpad: bool) -> Option<(f32, Vec2)> {
+/// Zoom factor a native pinch asks for over the preview area, with the anchor
+/// point relative to the picture area. Mouse-wheel input is always left to
+/// the scroll area, including while a modifier is held.
+fn zoom_input(ui: &mut egui::Ui, area: Rect) -> Option<(f32, Vec2)> {
     let (touch, hover) = ui.input(|input| {
         (
             input.multi_touch().map(|touch| touch.center_pos),
@@ -1722,37 +1718,7 @@ fn zoom_input(ui: &mut egui::Ui, area: Rect, trackpad: bool) -> Option<(f32, Vec
     if !area.contains(anchor) || touch.is_none() && !ui.rect_contains_pointer(area) {
         return None;
     }
-    let (zoom_speed, line_speed) = ui.ctx().options(|options| {
-        let input = &options.input_options;
-        (input.scroll_zoom_speed, input.line_scroll_speed)
-    });
-    let step = crate::image_preview::PreviewState::ZOOM_STEP;
-    let factor = ui.input_mut(|input| {
-        let pinch = input.multi_touch().is_some()
-            || input
-                .events
-                .iter()
-                .any(|event| matches!(event, egui::Event::Zoom(_)));
-        let mut factor = input.zoom_delta();
-        if !pinch {
-            // Without a pinch the zoom came from Ctrl/Cmd+wheel (Windows
-            // touchpad pinches included), to which egui applies its own curve,
-            // exp(scroll_zoom_speed * points). It keeps the modifiers from the
-            // start of the gesture, so this checks the source, not the keys.
-            factor = factor.powf(step.ln() / (zoom_speed * line_speed));
-        }
-        // Shift and Alt turn the wheel sideways; Ctrl pressed during a plain
-        // notch must not hand the rest of it to the scroll area.
-        if !trackpad
-            && !input.modifiers.shift
-            && !input.modifiers.alt
-            && input.smooth_scroll_delta.y != 0.0
-        {
-            factor *= step.powf(input.smooth_scroll_delta.y / line_speed);
-            input.smooth_scroll_delta.y = 0.0;
-        }
-        factor
-    });
+    let factor = ui.input(|input| input.zoom_delta());
     (factor != 1.0).then_some((factor, anchor - area.min))
 }
 
