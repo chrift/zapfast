@@ -395,6 +395,20 @@ pub(crate) enum InfoFocus {
     Back,
     /// The media row, after Back returned to the overview.
     MediaRow,
+    /// The members' View all row, after Back left the Members page.
+    MembersRow,
+    /// The first group in common the overview did not show, after View all
+    /// showed the rest.
+    CommonGroup(usize),
+}
+
+/// The info overview's sections shown in full rather than in part.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct InfoExpanded {
+    /// The group description, past its first lines.
+    pub description: bool,
+    /// The groups in common, past the first few.
+    pub common_groups: bool,
 }
 
 /// The "unread messages" divider of the open chat. It stays until another
@@ -606,6 +620,12 @@ pub struct App {
     /// The shown group's members in display order, sorted once per change
     /// rather than every frame.
     pub(crate) info_members: Option<(ChatId, Vec<(String, String)>)>,
+    /// What the Members page's search holds. It starts empty each time the
+    /// page opens.
+    pub(crate) info_member_search: String,
+    /// The overview's sections opened in full for the chat shown, until the
+    /// panel shows another chat or closes.
+    pub(crate) info_expanded: InfoExpanded,
     /// The shown group's invite link, asked for when its row is drawn and
     /// dropped with the panel: it is a secret, never kept longer.
     pub info_invite: Option<(ChatId, crate::group_admin::LinkState)>,
@@ -673,6 +693,9 @@ pub struct App {
     /// Demo/test: keep the open chat's header menu open.
     #[cfg(any(test, feature = "demo"))]
     pub open_header_menu: Option<ChatId>,
+    /// Demo/test: keep the call screen's microphone or camera menu open.
+    #[cfg(any(test, feature = "demo"))]
+    pub open_call_device_menu: Option<crate::calls::DeviceKind>,
     /// Demo/test: keep this group member's menu open in the info panel.
     #[cfg(any(test, feature = "demo"))]
     pub open_member_menu: Option<ChatId>,
@@ -930,8 +953,9 @@ pub struct App {
     call_surface_until: Option<Instant>,
     /// The microphones and speakers the call screen offers.
     pub call_devices: crate::calls::DeviceList,
-    /// Whether the call screen shows its device pickers.
-    pub call_devices_open: bool,
+    /// Whether one of the call screen's device menus is open, as the last
+    /// frame drew it.
+    pub call_device_menu_open: bool,
     /// Whether the full call screen is put aside so a chat can be read while
     /// the call runs. The call itself is untouched; a bar offers the way back.
     pub call_surface_hidden: bool,
@@ -1559,6 +1583,7 @@ impl App {
                 crate::util::twelve_hour_clock();
             })
             .ok();
+        app.apply_device_preferences();
         let folder = app.settings.download_folder.clone();
         for account in &app.accounts {
             account
@@ -1704,6 +1729,8 @@ impl App {
             info_media_request: 0,
             info_media_failed: false,
             info_members: None,
+            info_member_search: String::new(),
+            info_expanded: InfoExpanded::default(),
             info_invite: None,
             info_focus: None,
             chat_search: String::new(),
@@ -1746,6 +1773,8 @@ impl App {
             open_chat_menu: None,
             #[cfg(any(test, feature = "demo"))]
             open_header_menu: None,
+            #[cfg(any(test, feature = "demo"))]
+            open_call_device_menu: None,
             #[cfg(any(test, feature = "demo"))]
             open_member_menu: None,
             #[cfg(any(test, feature = "demo"))]
@@ -1861,7 +1890,7 @@ impl App {
             call_account: None,
             call_surface_until: None,
             call_devices: crate::calls::DeviceList::default(),
-            call_devices_open: false,
+            call_device_menu_open: false,
             call_surface_hidden: false,
             call_fullscreen: false,
             call_notified: None,
@@ -2127,6 +2156,7 @@ impl App {
             self.close_locked_folder();
         }
         self.sticker_shelf = StickerShelf::default();
+        self.sticker_view = None;
         self.sticker_emojis.clear();
         self.sticker_pack_created = None;
         self.account_menu = false;
@@ -2234,6 +2264,9 @@ impl App {
         account.backend.send(Command::SetDownloadFolder(
             self.settings.download_folder.clone(),
         ));
+        account
+            .backend
+            .send(Command::SetPreferredDevices(self.settings.devices.clone()));
         account.backend.send(Command::SetKeepChatsArchived(
             self.settings.keep_chats_archived,
         ));
@@ -4332,7 +4365,15 @@ impl App {
             Event::LinkPreview { url, preview } => self.link_preview_arrived(url, preview),
             Event::Call(update) => self.handle_call_update(*update),
             Event::PhoneOnlyCall(update) => self.handle_phone_only_call(*update),
-            Event::CallDevices(devices) => self.call_devices = *devices,
+            Event::CallDevices(devices) => {
+                // A picked device seen again under another name, or picked
+                // before names were saved, takes the name it has now.
+                if self.settings.devices.refresh_names(&devices) {
+                    self.mark_settings_dirty();
+                    self.apply_device_preferences();
+                }
+                self.call_devices = *devices;
+            }
             Event::CallVideo {
                 local,
                 remote,
@@ -5184,22 +5225,35 @@ impl App {
                     && self.image_preview.as_ref().is_some_and(|preview| {
                         preview.chat() == chat && preview.message() == message
                     });
+                // A click on an audio sticker's speaker asked for its sound.
+                // A hidden account's copy of the same message is not that
+                // request, and the sound only plays in the chat it came from.
+                let requested = !self.events_hidden
+                    && self
+                        .motion_playing
+                        .as_ref()
+                        .is_some_and(|(c, m)| *c == chat && *m == message);
+                let sticker = self.is_sticker_sound(&chat, &message);
+                let sound =
+                    requested && sticker && self.open_chat.as_deref() == Some(chat.as_str());
                 if let Some(motion) = self.motion_mut(&chat, &message) {
                     match result {
                         Ok(path) => {
                             motion.path = Some(path.clone());
                             motion.state = MediaState::Idle;
-                            if previewed {
+                            // An inline motion photo keeps playing its clip.
+                            if requested && sticker {
+                                self.motion_playing = None;
+                            }
+                            if sound {
+                                self.actions.push(Action::PlayVoice { message, path });
+                            } else if previewed {
                                 self.actions.push(Action::ExpandVideo { message, path });
                             }
                         }
                         Err(error) => {
                             motion.state = MediaState::Failed(error);
-                            if self
-                                .motion_playing
-                                .as_ref()
-                                .is_some_and(|(c, m)| *c == chat && *m == message)
-                            {
+                            if requested {
                                 self.motion_playing = None;
                             }
                         }
@@ -6165,6 +6219,8 @@ impl App {
             // when this chat cannot be asked for yet.
             self.reset_info_media();
             self.info_members = None;
+            self.info_member_search.clear();
+            self.info_expanded = InfoExpanded::default();
             self.info_invite = None;
             self.revalidate_avatar(&chat, true, Instant::now());
             self.info = Some(InfoPanel {
@@ -6206,6 +6262,8 @@ impl App {
         self.info = None;
         self.reset_info_media();
         self.info_members = None;
+        self.info_member_search.clear();
+        self.info_expanded = InfoExpanded::default();
         self.info_invite = None;
         self.info_focus = None;
         self.contact_edit = None;
@@ -6641,6 +6699,7 @@ impl App {
     fn motion_mut(&mut self, chat: &str, id: &str) -> Option<&mut crate::model::Motion> {
         match &mut self.conversations.get_mut(chat)?.message_mut(id)?.content {
             Content::Image { motion, .. } => motion.as_mut(),
+            Content::Sticker { audio, .. } => audio.as_mut(),
             _ => None,
         }
     }
@@ -7875,6 +7934,22 @@ impl App {
         self.settings_dirty = true;
     }
 
+    /// Hands the devices picked in Settings to everything that opens one: the
+    /// sound threads (recording and the shared output) and every account's
+    /// calls. A recording or call already running keeps its own.
+    fn apply_device_preferences(&mut self) {
+        let devices = self.settings.devices.clone();
+        crate::audio::set_preferred(crate::audio::Preferred {
+            microphone: devices.microphone.clone(),
+            speaker: devices.speaker.clone(),
+        });
+        for account in &self.accounts {
+            account
+                .backend
+                .send(Command::SetPreferredDevices(devices.clone()));
+        }
+    }
+
     /// A lock cancels exports for every account, including those off screen.
     fn sync_chat_export_permission(&mut self) {
         let allowed = !self.app_lock.is_locked();
@@ -8257,6 +8332,11 @@ impl App {
                 if page == Page::Settings && self.page != Page::Settings && self.is_connected() {
                     self.backend.send(Command::FetchAccountPrivacy);
                 }
+                // Devices come and go: list them again whenever Settings
+                // opens, for its microphone, speaker and camera pickers.
+                if page == Page::Settings && self.page != Page::Settings {
+                    self.backend.send(Command::RefreshCallDevices);
+                }
                 // The cache grows with every download: measure it again
                 // whenever Settings opens.
                 if page == Page::Settings && self.page != Page::Settings {
@@ -8342,6 +8422,7 @@ impl App {
             | Action::HangupCall
             | Action::StartVideoCall(_)
             | Action::SetCallMuted(_)
+            | Action::SetCallSpeakerMuted(_)
             | Action::SetCallCamera(_)
             | Action::SetCallMicrophone(_)
             | Action::SetCallSpeaker(_)
@@ -8865,7 +8946,36 @@ impl App {
             }
             Action::PreviewSticker(path) => {
                 if path.is_file() {
-                    self.sticker_view = Some(crate::image_preview::StickerPreview::new(path));
+                    let sound = self.open_chat.as_ref().and_then(|chat| {
+                        let conversation = self.conversations.get(chat)?;
+                        conversation.messages.iter().rev().find_map(|row| {
+                            let audio = row.content.sticker_audio()?;
+                            (row.content.media()?.path.as_ref() == Some(&path))
+                                .then(|| (chat.clone(), row.id.clone(), audio.clone()))
+                        })
+                    });
+                    // Opening an audio sticker large plays its sound, as on
+                    // the phone, unless it already plays or is on its way.
+                    if let Some((chat, message, audio)) = &sound
+                        && self.motion_playing != Some((chat.clone(), message.clone()))
+                        && !matches!(
+                            self.player.status(message).state,
+                            crate::audio::State::Playing
+                        )
+                    {
+                        // The picture starts over with the sound.
+                        crate::animation::restart(ctx, &path);
+                        self.actions.push(crate::ui::conversation::sound_action(
+                            chat,
+                            message,
+                            audio,
+                            crate::audio::State::Idle,
+                        ));
+                    }
+                    let sound = sound.map(|(_, message, _)| message);
+                    let mut view = crate::image_preview::StickerPreview::new(path);
+                    view.sound = sound;
+                    self.sticker_view = Some(view);
                     self.dialog = None;
                     self.picker = None;
                     // As for the image preview: the composer must not take
@@ -9612,9 +9722,11 @@ impl App {
                 // over one a run is still fetching.
                 self.video.stop();
                 self.voice_wanted = None;
+                self.cancel_sticker_sound();
                 self.voice_chat = self.open_chat.clone();
                 self.voice_clip_chat = self.open_chat.clone();
-                self.sync_voice_speed();
+                self.player
+                    .set_speed(self.voice_speed_for(Some(message.as_str())));
                 if let Err(error) = self.player.seek(&message, &path, fraction) {
                     self.toast_error(error);
                 }
@@ -10655,12 +10767,17 @@ impl App {
                     // The keyboard follows the view: Back after the media row
                     // opened the media view, the row after Back closed it.
                     self.info_focus = match (info.view, view) {
-                        (InfoView::Overview, InfoView::Media(_) | InfoView::Permissions) => {
-                            Some(InfoFocus::Back)
-                        }
+                        (
+                            InfoView::Overview,
+                            InfoView::Media(_) | InfoView::Permissions | InfoView::Members,
+                        ) => Some(InfoFocus::Back),
                         (InfoView::Media(_), InfoView::Overview) => Some(InfoFocus::MediaRow),
+                        (InfoView::Members, InfoView::Overview) => Some(InfoFocus::MembersRow),
                         _ => None,
                     };
+                    if view == InfoView::Members && info.view != view {
+                        self.info_member_search.clear();
+                    }
                     info.view = view;
                 }
             }
@@ -11042,6 +11159,20 @@ impl App {
                 for account in &self.accounts {
                     account.backend.send(Command::SetProxy(value.clone()));
                 }
+            }
+            Action::SetPreferredDevice(kind, device) => {
+                if self.settings.devices.get(kind) == device.as_deref() {
+                    return;
+                }
+                // The name it is listed under now, saved so Settings can name
+                // it while it is unplugged.
+                let name = device
+                    .as_deref()
+                    .and_then(|id| self.call_devices.label(kind, id))
+                    .map(str::to_owned);
+                self.settings.devices.set(kind, device, name);
+                self.mark_settings_dirty();
+                self.apply_device_preferences();
             }
             Action::SetStartWithSystem(enabled) => {
                 let waker = self.waker.clone();
@@ -12056,6 +12187,7 @@ impl App {
         self.player.stop();
         self.voice_chat = None;
         self.voice_wanted = None;
+        self.cancel_sticker_sound();
         let starting = self.video.message() != Some(message.as_str());
         self.video.toggle(&message, &path);
         self.video_chat = Some(chat.clone());
@@ -12159,16 +12291,73 @@ impl App {
 
     /// Plays or pauses audio and sends the first played receipt when needed.
     fn play_voice(&mut self, message: String, path: PathBuf) {
+        // Clips play from the open chat. One queued for a chat that closed
+        // since, locked for one, stays silent.
+        if !self
+            .open_chat
+            .as_ref()
+            .and_then(|chat| self.conversations.get(chat))
+            .is_some_and(|conversation| conversation.message(&message).is_some())
+        {
+            return;
+        }
         self.video.stop();
         self.voice_wanted = None;
+        self.cancel_sticker_sound();
         self.voice_chat = self.open_chat.clone();
         self.voice_clip_chat = self.open_chat.clone();
-        self.sync_voice_speed();
+        let speed = self.voice_speed_for(Some(&message));
+        self.player.set_speed(speed);
         if let Err(error) = self.player.toggle(&message, &path) {
             self.toast_error(error);
             return;
         }
-        self.tell_played(message);
+        if !self.voice_is_sticker(&message) {
+            self.tell_played(message);
+        }
+    }
+
+    /// Whether `message` in `chat` is an audio sticker with a sound.
+    fn is_sticker_sound(&self, chat: &str, message: &str) -> bool {
+        self.conversations
+            .get(chat)
+            .and_then(|conversation| conversation.message(message))
+            .is_some_and(|row| row.content.sticker_audio().is_some())
+    }
+
+    /// Drops a sticker sound still downloading, so it does not interrupt
+    /// a clip the reader chose after it.
+    fn cancel_sticker_sound(&mut self) {
+        if self
+            .motion_playing
+            .as_ref()
+            .is_some_and(|(chat, message)| self.is_sticker_sound(chat, message))
+        {
+            self.motion_playing = None;
+        }
+    }
+
+    /// Whether `message`, in the player's chat, is an audio sticker.
+    fn voice_is_sticker(&self, message: &str) -> bool {
+        self.voice_clip_chat
+            .as_ref()
+            .or(self.open_chat.as_ref())
+            .and_then(|chat| self.conversations.get(chat))
+            .and_then(|conversation| conversation.message(message))
+            .is_some_and(|row| matches!(row.content, Content::Sticker { .. }))
+    }
+
+    /// The speed for `message`: an audio sticker's sound plays as recorded,
+    /// voice messages follow their chat's speed.
+    fn voice_speed_for(&self, message: Option<&str>) -> f32 {
+        if message.is_some_and(|message| self.voice_is_sticker(message)) {
+            return 1.0;
+        }
+        let chat = self
+            .voice_clip_chat
+            .as_deref()
+            .or(self.open_chat.as_deref());
+        self.voice_speed_in(chat)
     }
 
     /// Gives `chat` its own voice message speed, or `None` to follow
@@ -12186,8 +12375,9 @@ impl App {
     /// Plays the clip in the player at the speed of its own chat, which may
     /// not be the one on screen.
     fn sync_voice_speed(&mut self) {
-        let chat = self.voice_clip_chat.clone().or(self.open_chat.clone());
-        self.player.set_speed(self.voice_speed_in(chat.as_deref()));
+        let current = self.player.current().map(str::to_owned);
+        self.player
+            .set_speed(self.voice_speed_for(current.as_deref()));
     }
 
     /// The clip in the player and its chat, while that chat is not the one
@@ -12254,6 +12444,10 @@ impl App {
         let Some(chat) = self.open_chat.clone() else {
             return;
         };
+        // A sticker's sound is not part of a run of voice messages.
+        if self.voice_is_sticker(finished) {
+            return;
+        }
         if self.voice_chat.as_ref() != Some(&chat) {
             return;
         }
@@ -19772,6 +19966,7 @@ mod tests {
         sticker.content = Content::Sticker {
             media: media(Some(paths[3].clone())),
             animated: false,
+            audio: None,
         };
         rows.push(sticker);
         let mut pending = message("chat", "pending", 7);
@@ -28200,6 +28395,182 @@ mod tests {
         assert!(app.open_chat.is_none());
         app.open_chat(id.into());
         assert_eq!(app.composer, "unfinished message");
+    }
+
+    #[test]
+    fn an_audio_sticker_plays_its_sound_at_normal_speed() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        let chat = "1@s.whatsapp.net";
+        app.chats.push(Chat::new(chat.into(), "Ada".into()));
+        app.apply(Action::SetVoiceSpeed(2.0), &ctx);
+        app.open_chat(chat.into());
+        let mut sticker = message(chat, "sticker", 1);
+        sticker.content = Content::Sticker {
+            media: crate::model::Media {
+                mime: "image/webp".into(),
+                size: 1,
+                width: None,
+                height: None,
+                album: None,
+                path: None,
+                state: MediaState::Idle,
+            },
+            animated: false,
+            audio: Some(Default::default()),
+        };
+        app.conversations.entry(chat.into()).or_default().messages =
+            vec![sticker, message(chat, "voice", 2)];
+        assert_eq!(app.voice_speed_for(Some("sticker")), 1.0);
+        assert_eq!(app.voice_speed_for(Some("voice")), 2.0);
+    }
+
+    fn audio_sticker(chat: &str, id: &str, sound: Option<&str>) -> Message {
+        let mut sticker = message(chat, id, 1);
+        sticker.content = Content::Sticker {
+            media: crate::model::Media {
+                mime: "image/webp".into(),
+                size: 1,
+                width: None,
+                height: None,
+                album: None,
+                path: Some("/sticker.webp".into()),
+                state: MediaState::Idle,
+            },
+            animated: true,
+            audio: Some(crate::model::Motion {
+                path: sound.map(PathBuf::from),
+                state: MediaState::Idle,
+            }),
+        };
+        sticker
+    }
+
+    /// Opens `chat` on an audio sticker whose sound the reader asked for and
+    /// is still downloading.
+    fn app_fetching_a_sticker_sound(chat: &str, ctx: &egui::Context) -> App {
+        let mut app = app();
+        app.chats.push(Chat::new(chat.into(), "Ada".into()));
+        app.open_chat(chat.into());
+        app.conversations.entry(chat.into()).or_default().messages = vec![
+            audio_sticker(chat, "sticker", None),
+            message(chat, "video", 2),
+        ];
+        app.apply(
+            Action::ToggleMotion {
+                chat: chat.into(),
+                message: "sticker".into(),
+            },
+            ctx,
+        );
+        app.actions.clear();
+        app
+    }
+
+    #[test]
+    fn a_video_played_after_a_sticker_sound_was_asked_for_keeps_playing() {
+        let ctx = egui::Context::default();
+        let chat = "1@s.whatsapp.net";
+        let mut app = app_fetching_a_sticker_sound(chat, &ctx);
+        app.apply(
+            Action::PlayVideo {
+                message: "video".into(),
+                path: "/video.mp4".into(),
+            },
+            &ctx,
+        );
+        app.apply_backend_event(
+            Event::Motion {
+                chat: chat.into(),
+                message: "sticker".into(),
+                result: Ok("/sound.ogg".into()),
+            },
+            true,
+        );
+        app.apply_actions(&ctx);
+        assert_eq!(
+            app.player.status("sticker").state,
+            crate::audio::State::Idle
+        );
+    }
+
+    #[test]
+    fn a_sticker_previewed_after_a_video_plays_its_sound_once_downloaded() {
+        let ctx = egui::Context::default();
+        let chat = "1@s.whatsapp.net";
+        let mut app = app_fetching_a_sticker_sound(chat, &ctx);
+        let directory = tempfile::tempdir().unwrap();
+        let picture = directory.path().join("sticker.webp");
+        std::fs::write(&picture, b"").unwrap();
+        if let Content::Sticker { media, audio, .. } =
+            &mut app.conversations.get_mut(chat).unwrap().messages[0].content
+        {
+            media.path = Some(picture.clone());
+            audio.as_mut().unwrap().state = MediaState::Downloading;
+        }
+        // The video drops the older request, and the large view asks again.
+        app.apply(
+            Action::PlayVideo {
+                message: "video".into(),
+                path: "/video.mp4".into(),
+            },
+            &ctx,
+        );
+        app.apply(Action::PreviewSticker(picture), &ctx);
+        app.apply_actions(&ctx);
+        app.apply_backend_event(
+            Event::Motion {
+                chat: chat.into(),
+                message: "sticker".into(),
+                result: Ok("/sound.ogg".into()),
+            },
+            true,
+        );
+        // Playing it needs a sound device, so the action stands in for it.
+        assert!(app.actions.iter().any(
+            |action| matches!(action, Action::PlayVoice { message, .. } if message == "sticker")
+        ));
+    }
+
+    #[test]
+    fn a_sticker_sound_stays_silent_once_its_chat_locks() {
+        let ctx = egui::Context::default();
+        let chat = "1@s.whatsapp.net";
+        let mut app = app_fetching_a_sticker_sound(chat, &ctx);
+        app.apply_backend_event(
+            Event::Motion {
+                chat: chat.into(),
+                message: "sticker".into(),
+                result: Ok("/sound.ogg".into()),
+            },
+            true,
+        );
+        let mut locked = Chat::new(chat.into(), "Ada".into());
+        locked.locked = true;
+        app.apply_backend_event(Event::ChatUpdated(Box::new(locked)), true);
+        assert_eq!(app.open_chat, None);
+        app.apply_actions(&ctx);
+        assert_eq!(
+            app.player.status("sticker").state,
+            crate::audio::State::Idle
+        );
+    }
+
+    #[test]
+    fn a_paused_sticker_sound_starts_over_with_its_picture() {
+        let chat = "1@s.whatsapp.net";
+        let sticker = audio_sticker(chat, "sticker", Some("/sound.ogg"));
+        let audio = sticker.content.sticker_audio().unwrap();
+        // Resuming would play the sound from where the voice bar paused it,
+        // while the picture starts over. Playing it needs a sound device, so
+        // the action stands in for it.
+        let action = crate::ui::conversation::sound_action(
+            chat,
+            "sticker",
+            audio,
+            crate::audio::State::Paused,
+        );
+        assert!(matches!(action, Action::SeekVoice { fraction, .. } if fraction == 0.0));
     }
 
     #[test]

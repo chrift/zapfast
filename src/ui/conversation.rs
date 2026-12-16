@@ -453,7 +453,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                 // With no chat list beside it, the header clears the traffic
                 // lights itself.
                 if narrow && theme::macos_chrome(ui.ctx()) {
-                    ui.add_space(theme::traffic_light_inset(ui.ctx()));
+                    ui.add_space(super::rail::lights_past(ui.ctx(), 0.0));
                 } else if app.sidebar_mode() == crate::model::SidebarDisplayMode::CollapsedIconsOnly
                     && app.page == crate::model::Page::Chats
                     && !super::macos_title_strip(app, ui.ctx())
@@ -1793,7 +1793,12 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                         .size()
                         .y
                 })
-                .or_else(|| ui.ctx().read_response(id).map(|previous| previous.rect.height()))
+                // The text's own height last frame: the editor's box adds its margin.
+                .or_else(|| {
+                    ui.ctx()
+                        .data(|data| data.get_temp::<Rect>(composer_text_id()))
+                        .map(|painted| painted.height())
+                })
                 .unwrap_or(line_height)
                 .clamp(min_text_height, min_text_height * 6.0);
             let row_height = (text_height + 2.0 * field_margin).max(line);
@@ -1873,14 +1878,26 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                         ui.set_width((field_width - 16.0).max(0.0));
                         ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.add_space(top);
+                        // The scroll area clips the text. One as tall as the
+                        // lines cut off the Arabic fallback, which is enlarged
+                        // to read as large as Latin text and draws beyond its
+                        // line, so it reaches into the padding around the text
+                        // and the editor's margin keeps the lines in place.
+                        let margin = Margin {
+                            left: 0,
+                            right: 0,
+                            top: whole_points(top),
+                            bottom: whole_points(bottom),
+                        };
+                        let overhang = f32::from(margin.top) + f32::from(margin.bottom);
+                        ui.add_space(top - f32::from(margin.top));
                         // Grow from one to six lines, then scroll. The height
                         // is this frame's draft, measured above, rather than
                         // the scroll area's memory of the last frame.
                         egui::ScrollArea::vertical()
                             .id_salt("composer-scroll")
-                            .max_height(text_height)
-                            .min_scrolled_height(text_height)
+                            .max_height(text_height + overhang)
+                            .min_scrolled_height(text_height + overhang)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 // egui 0.37 gives a text field at least a widget's height
@@ -1910,13 +1927,12 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                                 };
                                 let wrap = ui.available_width();
                                 ui.ctx().data_mut(|data| data.insert_temp(wrap_id, wrap));
-                                let selection_before = egui::TextEdit::load_state(ui.ctx(), id)
-                                    .and_then(|state| state.cursor.char_range())
-                                    .filter(|range| !range.is_empty());
+                                let caret_before = egui::TextEdit::load_state(ui.ctx(), id)
+                                    .and_then(|state| state.cursor.char_range());
+                                let selection_before = caret_before.filter(|range| !range.is_empty());
                                 let mut output = egui::TextEdit::multiline(&mut app.composer)
                                     .id(id)
-                                    .frame(Frame::NONE)
-                                    .margin(Margin::ZERO)
+                                    .frame(Frame::NONE.inner_margin(margin))
                                     .hint_text(
                                         egui::RichText::new(if app.pending.is_empty() {
                                             crate::i18n::gettext(app.locale, "Type a message")
@@ -1944,6 +1960,31 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                                     })
                                     .layouter(&mut layouter)
                                     .show(ui);
+                                // egui scrolls a moved caret's line box into view,
+                                // which leaves out the margin the line's marks and
+                                // descenders draw into. Scroll to the line with its
+                                // margin instead, as egui would: on an edit or a
+                                // caret move.
+                                let ends = |range: egui::text::CCursorRange| {
+                                    (range.primary.index, range.secondary.index)
+                                };
+                                if output.response.response.has_focus()
+                                    && let Some(range) = output.cursor_range
+                                    && (output.response.response.changed()
+                                        || caret_before.is_some_and(|before| ends(before) != ends(range)))
+                                {
+                                    let caret = output
+                                        .galley
+                                        .pos_from_cursor(range.primary)
+                                        .translate(output.galley_pos.to_vec2());
+                                    ui.scroll_to_rect(
+                                        Rect::from_min_max(
+                                            egui::pos2(caret.left(), caret.top() - f32::from(margin.top)),
+                                            egui::pos2(caret.right(), caret.bottom() + f32::from(margin.bottom)),
+                                        ),
+                                        None,
+                                    );
+                                }
                                 // egui moves the caret on any pointer press, including a
                                 // secondary click. A modal menu also disables the field.
                                 // Keep the selection the menu acts on until it closes.
@@ -2137,7 +2178,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                                     response.request_focus();
                                 }
                             });
-                        ui.add_space(bottom);
+                        ui.add_space(bottom - f32::from(margin.bottom));
                         });
                     });
                 if view_once
@@ -2328,6 +2369,11 @@ pub(crate) fn composer_pill_id() -> egui::Id {
 /// precisely. `App::at_bottom` covers ordinary UI checks.
 pub(crate) fn scroll_metrics_id(chat: &ChatId) -> egui::Id {
     egui::Id::unique(("message-scroll-metrics", chat))
+}
+
+/// `points` rounded down to whole points, for an editor's [`Margin`].
+fn whole_points(points: f32) -> i8 {
+    points.floor().clamp(0.0, f32::from(i8::MAX)) as i8
 }
 
 /// How far below the top of a composer text row the middle of its ink sits,
@@ -6117,6 +6163,23 @@ fn bubble_frame(
             None
         } else {
             match settled {
+                Some(width) if loose_reply(message) => {
+                    if let Some(quoted) = &message.quoted {
+                        reply_card(ui, view, message, quoted, width, actions);
+                    }
+                    let media = ui
+                        .scope(|ui| content(ui, view, message, width, reserve, actions))
+                        .response
+                        .rect;
+                    // The time stays under the loose media, at its outer
+                    // edge, however wide the quote's card above it is.
+                    let (row, _) = ui.allocate_exact_size(
+                        vec2(ui.min_rect().width().max(reserve), FOOTER_HEIGHT),
+                        Sense::hover(),
+                    );
+                    let right = media.right().max(row.left() + reserve).min(row.right());
+                    Some(Rect::from_x_y_ranges(row.left()..=right, row.y_range()))
+                }
                 Some(width) => {
                     if let Some(quoted) = &message.quoted {
                         quote_block(ui, view, message, quoted, width, actions);
@@ -6510,8 +6573,14 @@ const CAROUSEL_CARD_WIDTH: f32 = 280.0;
 const LOCATION_CARD_WIDTH: f32 = 300.0;
 const CAROUSEL_GAP: f32 = 8.0;
 
-/// Returns the shared card width, bounded by [`CARD_WIDTH`] and `cap`.
+/// Returns the shared card width, bounded by [`CARD_WIDTH`] and `cap`. A
+/// sticker's or round video's reply settles on its quote card's width.
 fn settled_width(ui: &egui::Ui, view: &View<'_>, message: &Message, cap: f32) -> Option<f32> {
+    if let Some(quoted) = &message.quoted
+        && let Some(media) = loose_media_width(message)
+    {
+        return Some(reply_card_width(ui, view, quoted, media, cap));
+    }
     if matches!(
         message.content,
         Content::Location { .. } | Content::LiveLocation { .. }
@@ -6595,6 +6664,111 @@ fn natural_text_width(ui: &egui::Ui, view: &View<'_>, message: &Message, cap: f3
     } else {
         widest
     })
+}
+
+/// Width of the media a message draws loose, without a bubble around it,
+/// even when it replies: a sticker or a round video.
+fn loose_media_width(message: &Message) -> Option<f32> {
+    match &message.content {
+        Content::Sticker { media, .. } => Some(
+            fit_sticker(
+                media.width.unwrap_or(STICKER_SIDE as u32) as f32,
+                media.height.unwrap_or(STICKER_SIDE as u32) as f32,
+            )
+            .x,
+        ),
+        Content::Video { note: true, .. } => Some(NOTE_SIDE),
+        _ => None,
+    }
+}
+
+/// Whether `message` is a sticker or round video replying to another: as
+/// in WhatsApp, the media stays loose and only its quote sits on a card in
+/// the bubble's colour, above it.
+fn loose_reply(message: &Message) -> bool {
+    message.quoted.is_some() && loose_media_width(message).is_some()
+}
+
+/// Room between a loose reply's card and the quote inside it.
+const REPLY_CARD_PAD: f32 = 4.0;
+
+/// A loose reply's card width: the quote on one line, no narrower than the
+/// media under it, so a short quote lines up with both its edges, and no
+/// wider than the quote of any other reply.
+fn reply_card_width(
+    ui: &egui::Ui,
+    view: &View<'_>,
+    quoted: &crate::model::Quoted,
+    media: f32,
+    cap: f32,
+) -> f32 {
+    let who = quoted_sender_name(view, quoted, &crate::i18n::gettext(view.locale, "You"));
+    let summary = markup::plain(
+        &quoted.summary_in(view.locale),
+        &quote_mentions(view, quoted),
+    );
+    let line = |text: &str, font| {
+        widgets::line(ui, text, font, view.palette.text, cap.max(1.0), 1)
+            .size()
+            .x
+    };
+    let text = line(&who, theme::semibold(12.5)).max(line(&summary, theme::regular(12.5)));
+    let natural = text + QUOTE_BAR + 17.0 + 2.0 * REPLY_CARD_PAD;
+    natural
+        .max(media.min(cap))
+        .min(CARD_WIDTH.min(cap))
+        .max(0.0)
+}
+
+/// Draws a loose reply's quote on a card of its own in the bubble's colour.
+fn reply_card(
+    ui: &mut egui::Ui,
+    view: &View<'_>,
+    message: &Message,
+    quoted: &crate::model::Quoted,
+    width: f32,
+    actions: &mut Vec<Action>,
+) {
+    let palette = view.palette;
+    let fill = if message.from_me {
+        palette.bubble_out
+    } else {
+        palette.bubble_in
+    };
+    let backdrop = ui.painter().add(egui::Shape::Noop);
+    let rect = Frame::new()
+        .inner_margin(Margin::same(REPLY_CARD_PAD as i8))
+        .show(ui, |ui| {
+            quote_block(
+                ui,
+                view,
+                message,
+                quoted,
+                (width - 2.0 * REPLY_CARD_PAD).max(0.0),
+                actions,
+            );
+        })
+        .response
+        .rect;
+    if ui.is_rect_visible(rect) {
+        ui.painter().set(
+            backdrop,
+            widgets::bubble_shape(
+                &palette,
+                rect,
+                fill,
+                None,
+                ui.ctx().pixels_per_point(),
+                ui.clip_rect().y_range(),
+            ),
+        );
+    }
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(
+            bubble_id(&view.chat.id, &message.id).with("reply-card"),
+            rect,
+        );
+    });
 }
 
 /// Width of a quote's accent bar.
@@ -8936,8 +9110,15 @@ fn content(
                 )
             }
         }
-        Content::Sticker { media, animated } => {
-            picture(ui, view, message, media, width, Some(*animated), actions);
+        Content::Sticker {
+            media,
+            animated,
+            audio,
+        } => {
+            let drawn = picture(ui, view, message, media, width, Some(*animated), actions);
+            if let Some(audio) = audio {
+                sticker_sound(ui, view, message, audio, drawn, actions);
+            }
             None
         }
         Content::Video {
@@ -10962,7 +11143,16 @@ fn picture(
             let (rect, response) = ui.allocate_exact_size(size, Sense::click());
             let mut unreadable = false;
             if ui.is_rect_visible(rect) {
-                match animation::frame(ui, path, rect, view.animate && response.hovered()) {
+                // An audio sticker moves while its sound plays, in step with it.
+                let sounding = matches!(message.content, Content::Sticker { audio: Some(_), .. })
+                    && sound_in_step(
+                        ui.ctx(),
+                        bubble_id(&view.chat.id, &message.id).with("sound-step"),
+                        path,
+                        view.player.status(&message.id).state,
+                    );
+                let moving = view.animate && (sounding || response.hovered());
+                match animation::frame(ui, path, rect, moving) {
                     animation::Frame::Ready(texture) => {
                         ui.painter().image(
                             texture.id(),
@@ -11228,17 +11418,6 @@ fn motion_clip(
         chat: view.chat.id.clone(),
         message: message.id.clone(),
     };
-    let badge = Rect::from_min_size(picture.min + vec2(6.0, 6.0), Vec2::splat(28.0));
-    let response = ui
-        .interact(
-            badge,
-            bubble_id(&view.chat.id, &message.id).with("motion"),
-            Sense::click(),
-        )
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    if response.clicked() {
-        actions.push(toggle());
-    }
     let frame = motion
         .path
         .as_ref()
@@ -11267,15 +11446,128 @@ fn motion_clip(
         (None, MediaState::Failed(_)) => Some(Icon::CircleAlert),
         (None, _) => Some(Icon::Play),
     };
+    let id = bubble_id(&view.chat.id, &message.id).with("motion");
+    let response = corner_badge(ui, id, picture, icon);
+    if response.clicked() {
+        actions.push(toggle());
+    }
+    if let MediaState::Failed(error) = &motion.state {
+        response.on_hover_text(error);
+    }
+}
+
+/// Draws an audio sticker's speaker in the corner of its picture. A click
+/// plays or stops the sound, fetching it first.
+fn sticker_sound(
+    ui: &mut egui::Ui,
+    view: &View<'_>,
+    message: &Message,
+    audio: &crate::model::Motion,
+    picture: Rect,
+    actions: &mut Vec<Action>,
+) {
+    if !ui.is_rect_visible(picture) {
+        return;
+    }
+    let state = view.player.status(&message.id).state;
+    let id = bubble_id(&view.chat.id, &message.id).with("sticker-sound");
+    if sound_badge(ui, id, picture, state, audio, view.locale).clicked() {
+        actions.push(sound_action(&view.chat.id, &message.id, audio, state));
+    }
+}
+
+/// Whether an audio sticker's sound is playing. When it starts, the
+/// sticker's animation starts over, so picture and sound begin together.
+pub(crate) fn sound_in_step(
+    ctx: &egui::Context,
+    id: egui::Id,
+    path: &std::path::Path,
+    state: crate::audio::State,
+) -> bool {
+    let playing = matches!(state, crate::audio::State::Playing);
+    let was =
+        ctx.data_mut(|data| std::mem::replace(data.get_temp_mut_or_default::<bool>(id), playing));
+    if playing && !was {
+        animation::restart(ctx, path);
+    }
+    playing
+}
+
+/// Plays or stops an audio sticker's sound, fetching it first. A playing
+/// sound stops rather than pauses, so the next click starts it, and the
+/// picture, from the beginning together. A sound paused in the voice bar
+/// starts over too, since its picture does.
+pub(crate) fn sound_action(
+    chat: &str,
+    message: &str,
+    audio: &crate::model::Motion,
+    state: crate::audio::State,
+) -> Action {
+    match &audio.path {
+        Some(_) if matches!(state, crate::audio::State::Playing) => Action::StopVoice,
+        Some(path) => Action::SeekVoice {
+            message: message.to_owned(),
+            path: path.clone(),
+            fraction: 0.0,
+        },
+        None => Action::ToggleMotion {
+            chat: chat.to_owned(),
+            message: message.to_owned(),
+        },
+    }
+}
+
+/// The speaker in an audio sticker's top left corner, in its bubble and in
+/// its large view.
+pub(crate) fn sound_badge(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    picture: Rect,
+    state: crate::audio::State,
+    audio: &crate::model::Motion,
+    locale: crate::i18n::Locale,
+) -> egui::Response {
+    use crate::audio::State;
+    let icon = match (state, &audio.state) {
+        (State::Loading, _) | (_, MediaState::Downloading) => None,
+        (State::Playing, _) => Some(Icon::Volume2),
+        (_, MediaState::Failed(_)) => Some(Icon::CircleAlert),
+        _ => Some(Icon::VolumeX),
+    };
+    let response = corner_badge(ui, id, picture, icon);
+    let label = match (&audio.state, state) {
+        (MediaState::Failed(error), _) => error.clone(),
+        (_, State::Playing) => {
+            crate::i18n::gettext(locale, "Stop the sticker's sound").into_owned()
+        }
+        _ => crate::i18n::gettext(locale, "Play the sticker's sound").into_owned(),
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
+    if !response.hovered() {
+        return response;
+    }
+    response.on_hover_text(label)
+}
+
+/// The round button in a picture's top left corner: a motion photo's play
+/// button or an audio sticker's speaker. `None` draws a spinner.
+fn corner_badge(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    picture: Rect,
+    icon: Option<Icon>,
+) -> egui::Response {
+    let badge = Rect::from_min_size(picture.min + vec2(6.0, 6.0), Vec2::splat(28.0));
+    let response = ui
+        .interact(badge, id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
     ui.painter()
         .circle_filled(badge.center(), 14.0, Color32::from_black_alpha(140));
     match icon {
         Some(icon) => theme::paint_icon(ui, icon, badge, 14.0, Color32::WHITE),
         None => theme::paint_spinner(ui, badge, 16.0, Color32::WHITE),
     }
-    if let MediaState::Failed(error) = &motion.state {
-        response.on_hover_text(error);
-    }
+    response
 }
 
 /// Whether this content downloads on its own once drawn, as the bubbles decide
@@ -13804,6 +14096,68 @@ END:VCARD"
     }
 
     #[test]
+    fn a_loose_reply_card_spans_its_media_and_grows_only_to_a_quote_width() {
+        with_still_view(|view| {
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let quoted = |summary: &str| crate::model::Quoted {
+                labelled: None,
+                chat: None,
+                id: "original".into(),
+                sender: "1@s.whatsapp.net".into(),
+                sender_name: Some("Ada".into()),
+                summary: summary.into(),
+                mentions: Vec::new(),
+            };
+            let long = "A long quoted message that runs well past the sticker under it.".repeat(3);
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert_eq!(
+                    reply_card_width(ui, view, &quoted("Ok"), STICKER_SIDE, 600.0),
+                    STICKER_SIDE
+                );
+                assert_eq!(
+                    reply_card_width(ui, view, &quoted(&long), STICKER_SIDE, 600.0),
+                    CARD_WIDTH
+                );
+                // A narrow window narrows the card with the media.
+                assert_eq!(
+                    reply_card_width(ui, view, &quoted(&long), NOTE_SIDE, 150.0),
+                    150.0
+                );
+            });
+            output.textures_delta.clear();
+        });
+        let mut message = crate::archive::tests::message("1@s.whatsapp.net", "reply", 0, false);
+        message.content = Content::Sticker {
+            media: Media {
+                mime: "image/webp".into(),
+                size: 1,
+                width: Some(128),
+                height: Some(512),
+                album: None,
+                path: None,
+                state: MediaState::Idle,
+            },
+            animated: false,
+            audio: None,
+        };
+        assert_eq!(loose_media_width(&message), Some(STICKER_SIDE / 4.0));
+        assert!(!loose_reply(&message), "a sticker without a quote");
+        message.quoted = Some(crate::model::Quoted {
+            labelled: None,
+            chat: None,
+            id: "original".into(),
+            sender: "1@s.whatsapp.net".into(),
+            sender_name: None,
+            summary: "Hi".into(),
+            mentions: Vec::new(),
+        });
+        assert!(loose_reply(&message));
+        message.content = Content::text("Hi");
+        assert!(!loose_reply(&message), "a text reply keeps its bubble");
+    }
+
+    #[test]
     fn the_footer_takes_a_slot_only_for_the_marks_on_the_bubble() {
         let ctx = egui::Context::default();
         let mut clock = 0.0;
@@ -15151,6 +15505,7 @@ mod reaction_tests {
             row(Content::Sticker {
                 media: media("image/webp", path, Idle),
                 animated: false,
+                audio: None,
             }),
         ]
     }

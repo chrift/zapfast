@@ -883,6 +883,10 @@ pub enum Content {
     Sticker {
         media: Media,
         animated: bool,
+        /// The sound of an audio sticker. Its download keys stay in the
+        /// raw message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio: Option<Motion>,
     },
     /// A WhatsApp sticker pack shared in a chat. Its stickers download when
     /// someone opens it.
@@ -1673,9 +1677,34 @@ impl Content {
         }
     }
 
+    /// An audio sticker's sound, when this is one.
+    pub fn sticker_audio(&self) -> Option<&Motion> {
+        match self {
+            Self::Sticker { audio, .. } => audio.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Keeps the sound file `old`, another copy of this audio sticker,
+    /// downloaded where this copy has none.
+    fn keep_sticker_audio(&mut self, old: &Content) {
+        if let (
+            Self::Sticker {
+                audio: Some(new), ..
+            },
+            Some(old),
+        ) = (&mut *self, old.sticker_audio())
+            && new.path.is_none()
+        {
+            new.path = old.path.clone();
+        }
+    }
+
     /// Carries downloaded file paths over from `old` when rederiving content
-    /// from the raw protobuf: the main attachment and each carousel card's image.
+    /// from the raw protobuf: the main attachment, a motion photo's clip, an
+    /// audio sticker's sound and each carousel card's image.
     pub fn keep_local_paths(&mut self, old: &Content) {
+        self.keep_sticker_audio(old);
         if let (Some(new), Some(old)) = (self.media_mut(), old.media()) {
             new.path = old.path.clone();
         }
@@ -1720,6 +1749,7 @@ impl Content {
     /// downloaded where this copy has none: the attachment, a motion photo's
     /// clip, and each carousel card's image. A file this copy has stays.
     pub fn fill_local_paths(&mut self, other: &Content) {
+        self.keep_sticker_audio(other);
         if let (Some(new), Some(old)) = (self.media_mut(), other.media())
             && new.path.is_none()
         {
@@ -1786,6 +1816,10 @@ impl Content {
         match self {
             Self::Image {
                 motion: Some(motion),
+                ..
+            }
+            | Self::Sticker {
+                audio: Some(motion),
                 ..
             } => forget(&mut motion.path, &mut motion.state),
             Self::Interactive {
@@ -2027,7 +2061,8 @@ impl Media {
     }
 }
 
-/// A motion photo's clip. Its download keys stay in the archive.
+/// A second file a message plays on request: a motion photo's clip or an
+/// audio sticker's sound. Its download keys stay in the archive.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Motion {
     /// Decrypted downloaded file.
@@ -2719,6 +2754,8 @@ pub enum InfoView {
     Media(MediaTab),
     /// A group's permissions, for its admins.
     Permissions,
+    /// Every member of a group, with a search over them.
+    Members,
 }
 
 /// The info panel beside the conversation. It can show a member of the open
@@ -3043,6 +3080,8 @@ pub enum Action {
     HangupCall,
     /// Mutes or unmutes the current call's microphone.
     SetCallMuted(bool),
+    /// Silences the call's speaker here, or lets it play again; the peer is not told.
+    SetCallSpeakerMuted(bool),
     /// Turns the current call's camera on or off.
     SetCallCamera(bool),
     /// Rebinds the current call's microphone; `None` is the system default.
@@ -3744,6 +3783,9 @@ pub enum Action {
     SetKeepChatsArchived(bool),
     /// Saves the proxy setting and reconnects. Empty follows the environment.
     SetProxy(String),
+    /// Picks the microphone, speaker or camera every recording, sound and call uses; `None` is
+    /// the system default (the first camera, for video).
+    SetPreferredDevice(crate::calls::DeviceKind, Option<String>),
     /// Plays a notification sound once, as a preview.
     PreviewSound(crate::settings::NotificationSound),
     ZoomBy(f32),
@@ -4339,6 +4381,22 @@ mod tests {
         let mut new = content(None, [None, None]);
         new.keep_local_paths(&old);
         assert_eq!(new, old);
+
+        let sticker = |path: Option<&str>, sound: Option<&str>| Content::Sticker {
+            media: image(path),
+            animated: false,
+            audio: Some(Motion {
+                path: sound.map(PathBuf::from),
+                state: MediaState::Idle,
+            }),
+        };
+        let old = sticker(Some("/sticker.webp"), Some("/sound.ogg"));
+        let mut new = sticker(None, None);
+        new.keep_local_paths(&old);
+        assert_eq!(new, old);
+        let mut cached = sticker(Some("/sticker.webp"), None);
+        cached.forget_files_in(std::path::Path::new("/"));
+        assert_eq!(cached, sticker(None, None));
     }
 
     #[test]
@@ -4944,6 +5002,7 @@ mod tests {
                 Content::Sticker {
                     media: media(),
                     animated: false,
+                    audio: None,
                 },
             ),
             row(
